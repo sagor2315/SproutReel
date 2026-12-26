@@ -1,0 +1,86 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    name: Build SproutReel Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install project dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web bundle (dist/)
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
+        run: npm run build
+
+      - name: Prepare Capacitor Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Apply SproutReel app icons to Android launcher
+        run: |
+          if [ -f "public/pwa-512x512.png" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick || true
+            if command -v convert >/dev/null 2>&1; then
+              RES="android/app/src/main/res"
+              for pair in "mipmap-mdpi:48" "mipmap-hdpi:72" "mipmap-xhdpi:96" "mipmap-xxhdpi:144" "mipmap-xxxhdpi:192"; do
+                dir="${pair%%:*}"
+                size="${pair##*:}"
+                mkdir -p "$RES/$dir"
+                convert public/pwa-512x512.png -resize "${size}x${size}" "$RES/$dir/ic_launcher.png"
+                convert public/pwa-512x512.png -resize "${size}x${size}" "$RES/$dir/ic_launcher_round.png"
+                fg_size=$((size * 72 / 100))
+                convert public/pwa-512x512.png -resize "${fg_size}x${fg_size}" -background "#0284c7" -gravity center -extent "${size}x${size}" "$RES/$dir/ic_launcher_foreground.png"
+              done
+              if [ -f "$RES/values/ic_launcher_background.xml" ]; then
+                sed -i 's/#FFFFFF/#0284c7/gi' "$RES/values/ic_launcher_background.xml" || true
+              fi
+            fi
+          fi
+
+      - name: Build installable debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Rename APK artifact
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk SproutReel-android.apk
+          ls -lh SproutReel-android.apk
+
+      - name: Upload SproutReel APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SproutReel-Android-APK
+          path: SproutReel-android.apk
+          retention-days: 90

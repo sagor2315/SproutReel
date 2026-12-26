@@ -1,0 +1,8 @@
+{
+  "name": "SproutReel",
+  "description": "A local-first, toddler-friendly kids video and shorts platform with strict whitelist filtering from YouTube and Facebook, daily screen time limits, offline travel mode, and passcode-protected parental controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
