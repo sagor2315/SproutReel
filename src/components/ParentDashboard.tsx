@@ -56,7 +56,7 @@ import {
 } from '../utils/cryptoVault';
 import { AVATAR_CATALOG, ChildAvatar } from './ChildAvatar';
 import { PWAInstallButton } from './PWAInstallButton';
-import { apiUrl } from '../utils/api';
+import { resolveYouTubeUrl } from '../utils/youtubeClient';
 
 type ParentSection = 'overview' | 'channels' | 'timer' | 'profiles' | 'vault';
 
@@ -248,34 +248,12 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
       setIsFetchingYouTube(true);
       setLinkFeedback(null);
       try {
-        const res = await fetch(apiUrl('/api/youtube/resolve'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: linkUrl.trim() }),
-        });
-        const data = (await res.json()) as {
-          error?: string;
-          channelId?: string;
-          channelName?: string;
-          canonicalUrl?: string;
-          shortsContinuation?: string;
-          videosContinuation?: string;
-          hasMore?: boolean;
-          videos?: Array<{
-            videoId: string;
-            title: string;
-            thumbnailUrl: string;
-            watchUrl: string;
-            isShort: boolean;
-            publishedAt?: string;
-          }>;
-        };
+        const data = await resolveYouTubeUrl(linkUrl.trim());
 
-        if (!res.ok || !data.videos || data.videos.length === 0) {
+        if (!data.videos || data.videos.length === 0) {
           setLinkFeedback({
             type: 'error',
             message:
-              data.error ||
               'Could not fetch that YouTube link. Please verify the video or channel is public.',
           });
           return;
@@ -490,11 +468,13 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
               : `"${resolvedCreatorName}" is synced and ready to watch.`,
           firstVideoId: firstPlayableId,
         });
-      } catch {
+      } catch (err) {
         setLinkFeedback({
           type: 'error',
           message:
-            'Could not reach YouTube right now. Check your internet connection or try again.',
+            err instanceof Error && err.message
+              ? err.message
+              : 'Could not reach YouTube right now. Check your internet connection or try again.',
         });
       } finally {
         setIsFetchingYouTube(false);

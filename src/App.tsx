@@ -25,7 +25,10 @@ import {
   loadEncryptedState,
   saveEncryptedState,
 } from './utils/cryptoVault';
-import { apiUrl } from './utils/api';
+import {
+  fetchMoreYouTubeVideos,
+  resolveYouTubeUrl,
+} from './utils/youtubeClient';
 import {
   AGE_GROUP_LABELS,
   filterVideosForChild,
@@ -420,27 +423,13 @@ export default function App() {
 
         // If channel was saved previously without pagination tokens (or user clicked Re-Sync), resolve fresh first!
         if (!shortsTok && !videosTok) {
-          const res = await fetch(apiUrl('/api/youtube/resolve'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: handleOrUrl }),
-          });
-          if (res.ok) {
-            const data = (await res.json()) as {
-              videos?: Array<{
-                videoId: string;
-                title: string;
-                thumbnailUrl: string;
-                watchUrl: string;
-                isShort: boolean;
-                publishedAt?: string;
-              }>;
-              shortsContinuation?: string;
-              videosContinuation?: string;
-            };
+          try {
+            const data = await resolveYouTubeUrl(handleOrUrl);
             shortsTok = data.shortsContinuation;
             videosTok = data.videosContinuation;
             appendBatch(data.videos ?? [], shortsTok, videosTok);
+          } catch {
+            // Keep existing videos if transient refresh fails
           }
         }
 
@@ -464,42 +453,20 @@ export default function App() {
           const token = useShorts ? shortsTok : videosTok;
           if (!token) break;
 
-          const res = await fetch(apiUrl('/api/youtube/more'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              continuationToken: token,
-              isShort: useShorts,
-              pages: 5,
-            }),
-          });
-
-          if (!res.ok) {
+          const data = await fetchMoreYouTubeVideos(token, useShorts, 5);
+          if (!data.videos || data.videos.length === 0) {
             if (useShorts) shortsTok = undefined;
             else videosTok = undefined;
             appendBatch([], shortsTok, videosTok);
             continue;
           }
 
-          const data = (await res.json()) as {
-            videos?: Array<{
-              videoId: string;
-              title: string;
-              thumbnailUrl: string;
-              watchUrl: string;
-              isShort: boolean;
-              publishedAt?: string;
-            }>;
-            nextContinuation?: string;
-          };
-
           if (useShorts) {
             shortsTok = data.nextContinuation;
           } else {
             videosTok = data.nextContinuation;
           }
-
-          appendBatch(data.videos ?? [], shortsTok, videosTok);
+          appendBatch(data.videos, shortsTok, videosTok);
         }
       } catch {
         // Ignore transient network errors gracefully
@@ -566,24 +533,7 @@ export default function App() {
           if (!latestSnap.channels.some((c) => c.id === ch.id)) continue;
 
           try {
-            const res = await fetch(apiUrl('/api/youtube/resolve'), {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ url: ch.handleOrUrl }),
-            });
-            if (!res.ok) continue;
-
-            const data = (await res.json()) as {
-              videos?: Array<{
-                videoId: string;
-                title: string;
-                thumbnailUrl: string;
-                watchUrl: string;
-                isShort: boolean;
-                publishedAt?: string;
-              }>;
-            };
-
+            const data = await resolveYouTubeUrl(ch.handleOrUrl);
             const fetched = data.videos ?? [];
             const fallbackArtwork = CATEGORY_META[ch.category]?.artwork ?? ARTWORK.garden;
             const checkedAt = new Date().toISOString();
