@@ -39,25 +39,27 @@ const OfflineThumb: React.FC<{ video: VideoItem; className?: string }> = ({
   video,
   className = 'w-full h-full object-cover',
 }) => {
-  const [src, setSrc] = useState<string>(video.artworkUrl || ARTWORK.garden);
+  const fallback = video.artworkUrl || ARTWORK.garden;
+  const [blobEntry, setBlobEntry] = useState<{ id: string; url: string } | null>(null);
 
   useEffect(() => {
     let active = true;
     let objUrl: string | null = null;
-    if (video.downloaded || video.hasLocalVideoBlob) {
-      getOfflineArtworkBlob(video.id).then((blob) => {
-        if (!active || !blob) return;
-        objUrl = URL.createObjectURL(blob);
-        setSrc(objUrl);
-      });
-    } else {
-      setSrc(video.artworkUrl || ARTWORK.garden);
+    if (!video.downloaded && !video.hasLocalVideoBlob) {
+      return;
     }
+    getOfflineArtworkBlob(video.id).then((blob) => {
+      if (!active || !blob) return;
+      objUrl = URL.createObjectURL(blob);
+      setBlobEntry({ id: video.id, url: objUrl });
+    });
     return () => {
       active = false;
       if (objUrl) URL.revokeObjectURL(objUrl);
     };
-  }, [video.id, video.downloaded, video.hasLocalVideoBlob, video.artworkUrl]);
+  }, [video.id, video.downloaded, video.hasLocalVideoBlob]);
+
+  const src = blobEntry && blobEntry.id === video.id ? blobEntry.url : fallback;
 
   return (
     <img
@@ -120,7 +122,9 @@ export const OfflineTravelView: React.FC<OfflineTravelViewProps> = ({
     let savedCount = 0;
     try {
       for (const file of files) {
-        if (!file.type.startsWith('video/')) continue;
+        const isVideoMime = file.type.startsWith('video/');
+        const isVideoExt = /\.(mp4|webm|mov|m4v|mkv|3gp)$/i.test(file.name);
+        if (!isVideoMime && !isVideoExt) continue;
         const videoId = `vid-local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const sizeMb = await saveOfflineVideoBlob(videoId, file);
         const { posterBlob, durationSeconds } = await generateVideoPosterBlob(file);

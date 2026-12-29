@@ -1,8 +1,48 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Download, Heart, Loader2, Play, Tv } from 'lucide-react';
 import { ChildProfile, VideoCategory, VideoItem, WhitelistedChannel } from '../types';
-import { CATEGORY_META } from '../data/seedData';
+import { ARTWORK, CATEGORY_META } from '../data/seedData';
 import { AGE_GROUP_LABELS, SOURCE_LABELS, formatDuration } from '../utils/contentFilter';
+import { getOfflineArtworkBlob } from '../utils/offlineMediaStore';
+
+const CardThumb: React.FC<{ video: VideoItem }> = ({ video }) => {
+  const fallback = video.artworkUrl || ARTWORK.garden;
+  const [blobEntry, setBlobEntry] = useState<{ id: string; url: string } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let objUrl: string | null = null;
+    if (!video.hasLocalVideoBlob && !video.downloaded) return;
+    getOfflineArtworkBlob(video.id).then((blob) => {
+      if (!active || !blob) return;
+      objUrl = URL.createObjectURL(blob);
+      setBlobEntry({ id: video.id, url: objUrl });
+    });
+    return () => {
+      active = false;
+      if (objUrl) URL.revokeObjectURL(objUrl);
+    };
+  }, [video.id, video.hasLocalVideoBlob, video.downloaded]);
+
+  const src = blobEntry && blobEntry.id === video.id ? blobEntry.url : fallback;
+  return (
+    <img
+      src={src}
+      alt={video.title}
+      referrerPolicy="no-referrer"
+      loading="lazy"
+      decoding="async"
+      onError={(e) => {
+        const img = e.currentTarget;
+        if (!img.dataset.fallbackApplied) {
+          img.dataset.fallbackApplied = '1';
+          img.src = ARTWORK.garden;
+        }
+      }}
+      className="w-full h-full object-cover object-center group-hover:scale-[1.03] transition-transform duration-300"
+    />
+  );
+};
 
 interface ExploreLibraryProps {
   videos: VideoItem[];
@@ -102,7 +142,10 @@ export const ExploreLibrary: React.FC<ExploreLibraryProps> = ({
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setSelectedCategory(cat)}
+                onClick={() => {
+                  setSelectedCategory(cat);
+                  setDisplayLimit(36);
+                }}
                 className={`min-h-[48px] px-5 py-2.5 rounded-2xl text-sm font-bold transition-all whitespace-nowrap shrink-0 ${
                   active
                     ? 'bg-sky-600 text-white shadow-sm'
@@ -126,7 +169,10 @@ export const ExploreLibrary: React.FC<ExploreLibraryProps> = ({
           <div className="flex items-center gap-2.5 overflow-x-auto no-scrollbar pb-1">
             <button
               type="button"
-              onClick={() => setSelectedChannelId('all')}
+              onClick={() => {
+                setSelectedChannelId('all');
+                setDisplayLimit(36);
+              }}
               className={`min-h-[44px] px-4 py-2 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center gap-2 ${
                 selectedChannelId === 'all'
                   ? 'bg-slate-900 text-white'
@@ -142,7 +188,10 @@ export const ExploreLibrary: React.FC<ExploreLibraryProps> = ({
                 <button
                   key={channel.id}
                   type="button"
-                  onClick={() => setSelectedChannelId(channel.id)}
+                  onClick={() => {
+                    setSelectedChannelId(channel.id);
+                    setDisplayLimit(36);
+                  }}
                   className={`min-h-[44px] px-4 py-2 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                     active
                       ? 'bg-slate-900 text-white'
@@ -188,21 +237,7 @@ export const ExploreLibrary: React.FC<ExploreLibraryProps> = ({
                     onClick={() => onPlayVideo(video.id)}
                     className="relative aspect-[4/3] w-full overflow-hidden bg-slate-100 text-left"
                   >
-                    <img
-                      src={video.artworkUrl}
-                      alt={video.title}
-                      referrerPolicy="no-referrer"
-                      loading="lazy"
-                      decoding="async"
-                      onError={(e) => {
-                        const img = e.currentTarget;
-                        if (!img.dataset.fallbackApplied) {
-                          img.dataset.fallbackApplied = '1';
-                          img.src = '/src/assets/images/reel_alphabet_garden_1795774223198.jpg';
-                        }
-                      }}
-                      className="w-full h-full object-cover object-center group-hover:scale-[1.03] transition-transform duration-300"
-                    />
+                    <CardThumb video={video} />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/55 via-transparent to-transparent" />
                     <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between text-white">
                       <span className="w-12 h-12 rounded-full bg-white/95 text-sky-700 flex items-center justify-center">

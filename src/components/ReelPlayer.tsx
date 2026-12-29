@@ -32,7 +32,7 @@ interface ReelPlayerProps {
   onSelectVideo: (videoId: string) => void;
   onToggleLike: (videoId: string) => void;
   onToggleDownload: (videoId: string) => void;
-  onWatchSecondTick: (video: VideoItem) => void;
+  onWatchSecondTick?: (video: VideoItem) => void;
   onVideoStarted: (video: VideoItem) => void;
   onOpenExplore: () => void;
   onOpenChildSwitcher: () => void;
@@ -42,42 +42,38 @@ interface ReelPlayerProps {
   onLoadMore?: () => void;
 }
 
-const SLIDE_EASE = 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)';
-const SLIDE_DURATION_MS = 240;
+const SLIDE_EASE = 'transform 165ms cubic-bezier(0.2, 0.9, 0.25, 1)';
+const SLIDE_DURATION_MS = 165;
+const prewarmedImageUrls = new Set<string>();
 
-/** Resolves cached IndexedDB poster blob when offline, falling back to video.artworkUrl */
+/** Synchronously falls back to artworkUrl on frame 0 (no stale previous thumbnail flash!) */
 function useResolvedPoster(video: VideoItem | null): string {
   const fallback = video?.artworkUrl || ARTWORK.garden;
-  const [src, setSrc] = useState<string>(fallback);
+  const [blobEntry, setBlobEntry] = useState<{ id: string; url: string } | null>(null);
 
   useEffect(() => {
     let active = true;
     let objUrl: string | null = null;
-    if (!video) {
-      setSrc(ARTWORK.garden);
+    if (!video || (!video.hasLocalVideoBlob && !video.downloaded)) {
       return;
     }
-    if (video.hasLocalVideoBlob || video.downloaded) {
-      getOfflineArtworkBlob(video.id).then((blob) => {
-        if (!active) return;
-        if (blob) {
-          objUrl = URL.createObjectURL(blob);
-          setSrc(objUrl);
-        } else {
-          setSrc(video.artworkUrl || ARTWORK.garden);
-        }
-      });
-    } else {
-      setSrc(video.artworkUrl || ARTWORK.garden);
-    }
+
+    getOfflineArtworkBlob(video.id).then((blob) => {
+      if (!active || !blob) return;
+      objUrl = URL.createObjectURL(blob);
+      setBlobEntry({ id: video.id, url: objUrl });
+    });
 
     return () => {
       active = false;
       if (objUrl) URL.revokeObjectURL(objUrl);
     };
-  }, [video?.id, video?.hasLocalVideoBlob, video?.downloaded, video?.artworkUrl]);
+  }, [video?.id, video?.hasLocalVideoBlob, video?.downloaded]);
 
-  return src;
+  if (video && blobEntry && blobEntry.id === video.id) {
+    return blobEntry.url;
+  }
+  return fallback;
 }
 
 /**
@@ -175,6 +171,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
   const [isPlaying, setIsPlaying] = useState(true);
   const [isMuted, setIsMuted] = useState(true);
   const [iframeInitialMuted, setIframeInitialMuted] = useState(true);
+  const [iframeSeedYtId, setIframeSeedYtId] = useState<string | null>(null);
   const [localVideoObjectUrl, setLocalVideoObjectUrl] = useState<string | null>(null);
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
     width: 0,
@@ -186,9 +183,18 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const posterOverlayRef = useRef<HTMLImageElement | null>(null);
   const nativeVideoRef = useRef<HTMLVideoElement | null>(null);
   const progressBarRef = useRef<HTMLDivElement | null>(null);
   const elapsedSecRef = useRef<number>(0);
+
+  const ytPlayerReadyRef = useRef<boolean>(false);
+  const loadedYtIdRef = useRef<string | null>(null);
+  const queuedYtIdRef = useRef<string | null>(null);
+  const posterRevealTimerRef = useRef<number | null>(null);
+  const pendingSlideVideoIdRef = useRef<string | null>(null);
+  const onSelectVideoRef = useRef(onSelectVideo);
+  const onWatchSecondTickRef = useRef(onWatchSecondTick);
 
   const isMutedRef = useRef<boolean>(isMuted);
   const isPlayingRef = useRef<boolean>(isPlaying);
@@ -207,6 +213,9 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
   const noteIndexRef = useRef<number>(0);
   const wheelLockRef = useRef<number>(0);
   const lastLoggedVideoRef = useRef<string | null>(null);
+
+  onSelectVideoRef.current = onSelectVideo;
+  onWatchSecondTickRef.current = onWatchSecondTick;
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -252,7 +261,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
   // Immediately snap the 3-slide track back to center BEFORE paint whenever active video commits
   useLayoutEffect(() => {
     const track = trackRef.current;
-    if (track) {
+    if (track && !isDraggingRef.current) {
       track.style.transition = 'none';
       track.style.transform = 'translate3d(0, 0, 0)';
     }
@@ -268,21 +277,163 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
       if (slideTimerRef.current !== null) {
         window.clearTimeout(slideTimerRef.current);
       }
+      if (posterRevealTimerRef.current !== null) {
+        window.clearTimeout(posterRevealTimerRef.current);
+      }
     };
   }, []);
 
-  const sendYouTubeCommand = useCallback((func: string, args: unknown[] = []) => {
+  const isPosterShowingRef = useRef<boolean>(true);
+  const ytApiReadyRef = useRef<boolean>(false);
+
+  const showPosterOverlay = useCallback((visible: boolean, autoRevealFallback = false) => {
+    isPosterShowingRef.current = visible;
+    if (posterRevealTimerRef.current !== null) {
+      window.clearTimeout(posterRevealTimerRef.current);
+      posterRevealTimerRef.current = null;
+    }
+    const img = posterOverlayRef.current;
+    if (img) {
+      img.style.opacity = visible ? '1' : '0';
+    }
+    if (visible && autoRevealFallback) {
+      posterRevealTimerRef.current = window.setTimeout(() => {
+        posterRevealTimerRef.current = null;
+        isPosterShowingRef.current = false;
+        if (posterOverlayRef.current) {
+          posterOverlayRef.current.style.opacity = '0';
+        }
+      }, 2200);
+    }
+  }, []);
+
+  const sendYouTubeRaw = useCallback((payload: Record<string, unknown>) => {
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
     try {
-      win.postMessage(
-        JSON.stringify({ event: 'command', func, args }),
-        'https://www.youtube-nocookie.com'
-      );
+      win.postMessage(JSON.stringify(payload), 'https://www.youtube-nocookie.com');
     } catch {
       // Ignore if iframe is still initializing
     }
   }, []);
+
+  const sendYouTubeCommand = useCallback(
+    (func: string, args: unknown[] = []) => {
+      sendYouTubeRaw({ event: 'command', func, args });
+    },
+    [sendYouTubeRaw]
+  );
+
+  // Switch active video inside the EXISTING persistent YouTube iframe (avoids 1-2s WebView iframe rebuild!)
+  const requestYouTubeVideo = useCallback(
+    (youtubeId: string) => {
+      if (!youtubeId || !/^[A-Za-z0-9_-]{11}$/.test(youtubeId)) return;
+      if (loadedYtIdRef.current === youtubeId) return;
+
+      showPosterOverlay(true, true);
+
+      if (!ytPlayerReadyRef.current || !iframeRef.current?.contentWindow) {
+        queuedYtIdRef.current = youtubeId;
+        return;
+      }
+
+      loadedYtIdRef.current = youtubeId;
+      queuedYtIdRef.current = null;
+      sendYouTubeCommand('loadVideoById', [{ videoId: youtubeId, startSeconds: 0 }]);
+      sendYouTubeCommand(isMutedRef.current ? 'mute' : 'unMute');
+      if (isLockedRef.current) {
+        sendYouTubeCommand('pauseVideo');
+      } else {
+        sendYouTubeCommand('playVideo');
+      }
+    },
+    [sendYouTubeCommand, showPosterOverlay]
+  );
+
+  // Listen for YouTube player state events to fade out poster overlay on exact first PLAYING frame & loop Shorts
+  useEffect(() => {
+    const onMessage = (e: MessageEvent) => {
+      if (
+        typeof e.origin !== 'string' ||
+        (!e.origin.includes('youtube-nocookie.com') && !e.origin.includes('youtube.com'))
+      ) {
+        return;
+      }
+      let data: unknown = e.data;
+      if (typeof data === 'string') {
+        try {
+          data = JSON.parse(data);
+        } catch {
+          return;
+        }
+      }
+      if (!data || typeof data !== 'object') return;
+      const msg = data as {
+        event?: string;
+        info?: number | { playerState?: number };
+      };
+
+      if (msg.event === 'onReady') {
+        ytPlayerReadyRef.current = true;
+        ytApiReadyRef.current = true;
+        const queued = queuedYtIdRef.current;
+        if (queued) {
+          loadedYtIdRef.current = null;
+          requestYouTubeVideo(queued);
+        } else if (loadedYtIdRef.current && loadedYtIdRef.current !== iframeSeedYtId) {
+          const retryId = loadedYtIdRef.current;
+          loadedYtIdRef.current = null;
+          requestYouTubeVideo(retryId);
+        }
+        return;
+      }
+
+      if (msg.event === 'onError') {
+        showPosterOverlay(false);
+        return;
+      }
+
+      const playerState =
+        msg.event === 'onStateChange' && typeof msg.info === 'number'
+          ? msg.info
+          : msg.event === 'infoDelivery' &&
+              msg.info &&
+              typeof msg.info === 'object' &&
+              typeof msg.info.playerState === 'number'
+            ? msg.info.playerState
+            : null;
+
+      if (playerState === 1) {
+        // PLAYING — reveal live video seamlessly on exact first frame
+        showPosterOverlay(false);
+      } else if (playerState === 0 && isPlayingRef.current && !isLockedRef.current) {
+        // ENDED — loop smoothly when loaded via loadVideoById
+        sendYouTubeCommand('seekTo', [0, true]);
+        sendYouTubeCommand('playVideo');
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [iframeSeedYtId, requestYouTubeVideo, sendYouTubeCommand, showPosterOverlay]);
+
+  // Background-warm next few thumbnails so rapid swiping never waits for image decode
+  useEffect(() => {
+    if (videos.length <= 1) return;
+    const offsets = [1, 2, 3, -1];
+    for (const off of offsets) {
+      const v = videos[(currentIndex + off + videos.length) % videos.length];
+      if (!v || !v.artworkUrl || prewarmedImageUrls.has(v.artworkUrl)) continue;
+      if (prewarmedImageUrls.size > 160) {
+        prewarmedImageUrls.clear();
+      }
+      prewarmedImageUrls.add(v.artworkUrl);
+      const img = new Image();
+      img.referrerPolicy = 'no-referrer';
+      img.decoding = 'async';
+      img.src = v.artworkUrl;
+    }
+  }, [currentIndex, videos]);
 
   // Measure video stage container
   useEffect(() => {
@@ -311,14 +462,14 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
       progressBarRef.current.style.width = '0%';
     }
     setIsPlaying(true);
-    setIframeInitialMuted(isMutedRef.current);
     noteIndexRef.current = 0;
+    pendingSlideVideoIdRef.current = null;
 
     if (currentVideo && lastLoggedVideoRef.current !== `${activeChild.id}:${currentVideo.id}`) {
       lastLoggedVideoRef.current = `${activeChild.id}:${currentVideo.id}`;
       onVideoStarted(currentVideo);
     }
-  }, [currentVideo?.id, activeChild.id, offlineOnlyMode]);
+  }, [currentVideo?.id, activeChild.id, offlineOnlyMode, onVideoStarted]);
 
   const useLocalVideo = Boolean(currentVideo?.hasLocalVideoBlob && localVideoObjectUrl);
   const useYouTubeEmbed = Boolean(
@@ -327,6 +478,33 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
       /^[A-Za-z0-9_-]{11}$/.test(currentVideo.youtubeId) &&
       !offlineOnlyMode
   );
+
+  // Keep a single persistent YouTube iframe mounted while swiping between YouTube videos
+  useEffect(() => {
+    if (!useYouTubeEmbed || !currentVideo?.youtubeId) {
+      setIframeSeedYtId(null);
+      ytPlayerReadyRef.current = false;
+      ytApiReadyRef.current = false;
+      loadedYtIdRef.current = null;
+      queuedYtIdRef.current = null;
+      return;
+    }
+
+    if (!iframeSeedYtId) {
+      setIframeInitialMuted(isMutedRef.current);
+      setIframeSeedYtId(currentVideo.youtubeId);
+      loadedYtIdRef.current = currentVideo.youtubeId;
+      ytPlayerReadyRef.current = false;
+      ytApiReadyRef.current = false;
+      queuedYtIdRef.current = null;
+      showPosterOverlay(true, true);
+      return;
+    }
+
+    if (loadedYtIdRef.current !== currentVideo.youtubeId) {
+      requestYouTubeVideo(currentVideo.youtubeId);
+    }
+  }, [useYouTubeEmbed, currentVideo?.youtubeId, iframeSeedYtId, requestYouTubeVideo, showPosterOverlay]);
 
   // Sync play/pause & mute state cleanly with native <video> & YouTube iframe
   useEffect(() => {
@@ -361,7 +539,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     if (!currentVideo || !isPlaying || isLocked || useLocalVideo) return;
 
     const timer = window.setInterval(() => {
-      onWatchSecondTick(currentVideo);
+      onWatchSecondTickRef.current?.(currentVideo);
       const next = elapsedSecRef.current + 1;
       elapsedSecRef.current = next >= currentVideo.durationSeconds ? 0 : next;
       if (progressBarRef.current) {
@@ -381,7 +559,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     }, 1000);
 
     return () => window.clearInterval(timer);
-  }, [currentVideo, isPlaying, isLocked, useLocalVideo, useYouTubeEmbed, onWatchSecondTick]);
+  }, [currentVideo, isPlaying, isLocked, useLocalVideo, useYouTubeEmbed]);
 
   const togglePlayPause = useCallback(() => {
     setIsPlaying((prev) => {
@@ -428,11 +606,28 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     track.style.transform = 'translate3d(0, 0, 0)';
   }, []);
 
+  const commitPendingSlideNow = useCallback(() => {
+    if (slideTimerRef.current !== null) {
+      window.clearTimeout(slideTimerRef.current);
+      slideTimerRef.current = null;
+    }
+    const pendingId = pendingSlideVideoIdRef.current;
+    pendingSlideVideoIdRef.current = null;
+    isAnimatingRef.current = false;
+    if (pendingId) {
+      onSelectVideoRef.current(pendingId);
+    }
+  }, []);
+
   const triggerSlide = useCallback(
     (direction: 'next' | 'prev') => {
-      if (isAnimatingRef.current || videos.length <= 1 || isLockedRef.current) {
+      if (videos.length <= 1 || isLockedRef.current) {
         snapBackToCenter();
         return;
+      }
+
+      if (isAnimatingRef.current) {
+        commitPendingSlideNow();
       }
 
       const targetIdx =
@@ -443,8 +638,19 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
       if (!targetVideo) return;
 
       isAnimatingRef.current = true;
+      pendingSlideVideoIdRef.current = targetVideo.id;
       nativeVideoRef.current?.pause();
       if (!isMutedRef.current) playTapChime();
+
+      // Start loading next YouTube video IMMEDIATELY at t=0ms in parallel with the 165ms slide animation!
+      if (
+        !offlineOnlyMode &&
+        !targetVideo.hasLocalVideoBlob &&
+        targetVideo.youtubeId &&
+        iframeSeedYtId
+      ) {
+        requestYouTubeVideo(targetVideo.youtubeId);
+      }
 
       const track = trackRef.current;
       if (track) {
@@ -459,10 +665,19 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
 
       slideTimerRef.current = window.setTimeout(() => {
         slideTimerRef.current = null;
-        onSelectVideo(targetVideo.id);
+        pendingSlideVideoIdRef.current = null;
+        onSelectVideoRef.current(targetVideo.id);
       }, SLIDE_DURATION_MS);
     },
-    [videos, currentIndex, onSelectVideo, snapBackToCenter]
+    [
+      videos,
+      currentIndex,
+      offlineOnlyMode,
+      iframeSeedYtId,
+      requestYouTubeVideo,
+      snapBackToCenter,
+      commitPendingSlideNow,
+    ]
   );
 
   const goNext = useCallback(() => triggerSlide('next'), [triggerSlide]);
@@ -518,13 +733,13 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     const elapsedMs = Math.max(1, Date.now() - gestureStartTimeRef.current);
     const velocityY = Math.abs(deltaY) / elapsedMs;
     const stageH = stageRef.current?.clientHeight || window.innerHeight || 700;
-    const distanceThreshold = Math.min(stageH * 0.14, 96);
+    const distanceThreshold = Math.min(stageH * 0.12, 82);
 
     const canSwipe = videosLenRef.current > 1;
     const shouldAdvance =
-      canSwipe && (deltaY <= -distanceThreshold || (deltaY <= -28 && velocityY >= 0.28));
+      canSwipe && (deltaY <= -distanceThreshold || (deltaY <= -24 && velocityY >= 0.22));
     const shouldGoBack =
-      canSwipe && (deltaY >= distanceThreshold || (deltaY >= 28 && velocityY >= 0.28));
+      canSwipe && (deltaY >= distanceThreshold || (deltaY >= 24 && velocityY >= 0.22));
 
     isDraggingRef.current = false;
     activePointerIdRef.current = null;
@@ -545,15 +760,28 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     }
   }, []);
 
-  // Native non-passive touch listeners: zero React re-renders during drag for 60fps on Android 10!
+  const commitPendingSlideRef = useRef(commitPendingSlideNow);
+  commitPendingSlideRef.current = commitPendingSlideNow;
+
+  // Native non-passive touch listeners kept permanently attached (zero teardown gap across swipes!)
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
 
     const onTouchStart = (e: TouchEvent) => {
-      if (e.touches.length !== 1 || isAnimatingRef.current || isLockedRef.current) return;
+      if (e.touches.length !== 1 || isLockedRef.current) return;
       const target = e.target as HTMLElement | null;
       if (target?.closest('button, a, input, select, textarea')) return;
+
+      // Allow instant rapid consecutive swiping — never drop a finger touch mid-animation!
+      if (isAnimatingRef.current) {
+        commitPendingSlideRef.current();
+        const track = trackRef.current;
+        if (track) {
+          track.style.transition = 'none';
+          track.style.transform = 'translate3d(0, 0, 0)';
+        }
+      }
 
       const touch = e.touches[0];
       isDraggingRef.current = true;
@@ -573,7 +801,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
       const deltaX =
         gestureStartXRef.current !== null ? touch.clientX - gestureStartXRef.current : 0;
 
-      if (Math.abs(deltaY) >= Math.abs(deltaX) * 0.5 && e.cancelable) {
+      if (Math.abs(deltaY) >= Math.abs(deltaX) * 0.45 && e.cancelable) {
         e.preventDefault();
       }
 
@@ -614,7 +842,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
       el.removeEventListener('touchend', onTouchEnd);
       el.removeEventListener('touchcancel', onTouchCancel);
     };
-  }, [finishSwipeGesture, currentVideo?.id]);
+  }, [finishSwipeGesture]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === 'touch' || isAnimatingRef.current || isLockedRef.current) return;
@@ -834,8 +1062,8 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
                     </div>
                   )}
                 </div>
-              ) : useYouTubeEmbed && currentVideo.youtubeId ? (
-                /* 100% Kid-Locked YouTube Embed — NO blur-2xl GPU hog for fast Android 10 rendering */
+              ) : useYouTubeEmbed && iframeSeedYtId ? (
+                /* Persistent Kid-Locked YouTube Embed — switches via loadVideoById in ~200ms instead of 1-2s iframe rebuild! */
                 <div
                   className="relative w-full h-full overflow-hidden flex items-center justify-center"
                   style={{
@@ -843,44 +1071,79 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
                       'radial-gradient(circle at 50% 45%, #1e293b 0%, #090d16 70%, #020617 100%)',
                   }}
                 >
-                  {isVerticalShort ? (
+                  <div
+                    className={
+                      isVerticalShort
+                        ? 'relative w-full h-full flex items-center justify-center overflow-hidden'
+                        : 'relative z-0 w-full aspect-video max-h-full bg-black overflow-hidden'
+                    }
+                  >
                     <iframe
                       ref={iframeRef}
-                      key={currentVideo.youtubeId}
+                      key="persistent-yt-player"
                       title={currentVideo.title}
                       tabIndex={-1}
                       sandbox="allow-scripts allow-same-origin allow-presentation"
-                      src={`https://www.youtube-nocookie.com/embed/${currentVideo.youtubeId}?autoplay=1&controls=0&disablekb=1&fs=0&iv_load_policy=3&rel=0&modestbranding=1&playsinline=1&loop=1&playlist=${currentVideo.youtubeId}&mute=${iframeInitialMuted ? 1 : 0}&enablejsapi=1&origin=${embedOrigin}`}
+                      src={`https://www.youtube-nocookie.com/embed/${iframeSeedYtId}?autoplay=1&controls=0&disablekb=1&fs=0&iv_load_policy=3&rel=0&modestbranding=1&playsinline=1&mute=${iframeInitialMuted ? 1 : 0}&enablejsapi=1&origin=${embedOrigin}`}
                       allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                       onLoad={() => {
-                        if (isLocked || !isPlayingRef.current) {
-                          sendYouTubeCommand('pauseVideo');
-                        }
-                        sendYouTubeCommand(isMutedRef.current ? 'mute' : 'unMute');
-                      }}
-                      style={youtubeShortStyle}
-                      className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full h-full border-0 max-w-none"
-                    />
-                  ) : (
-                    <div className="relative z-0 w-full aspect-video max-h-full bg-black overflow-hidden">
-                      <iframe
-                        ref={iframeRef}
-                        key={currentVideo.youtubeId}
-                        title={currentVideo.title}
-                        tabIndex={-1}
-                        sandbox="allow-scripts allow-same-origin allow-presentation"
-                        src={`https://www.youtube-nocookie.com/embed/${currentVideo.youtubeId}?autoplay=1&controls=0&disablekb=1&fs=0&iv_load_policy=3&rel=0&modestbranding=1&playsinline=1&loop=1&playlist=${currentVideo.youtubeId}&mute=${iframeInitialMuted ? 1 : 0}&enablejsapi=1&origin=${embedOrigin}`}
-                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                        onLoad={() => {
-                          if (isLocked || !isPlayingRef.current) {
+                        ytPlayerReadyRef.current = true;
+                        sendYouTubeRaw({ event: 'listening', id: 1, channel: 'widget' });
+                        sendYouTubeCommand('addEventListener', ['onStateChange']);
+                        sendYouTubeCommand('addEventListener', ['onReady']);
+                        sendYouTubeCommand('addEventListener', ['onError']);
+
+                        const queued = queuedYtIdRef.current;
+                        if (queued && queued !== loadedYtIdRef.current) {
+                          requestYouTubeVideo(queued);
+                        } else {
+                          if (isLockedRef.current || !isPlayingRef.current) {
                             sendYouTubeCommand('pauseVideo');
                           }
                           sendYouTubeCommand(isMutedRef.current ? 'mute' : 'unMute');
-                        }}
-                        className="pointer-events-none w-full h-full border-0"
-                      />
-                    </div>
-                  )}
+                        }
+                      }}
+                      style={isVerticalShort ? youtubeShortStyle : undefined}
+                      className={
+                        isVerticalShort
+                          ? 'pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full h-full border-0 max-w-none'
+                          : 'pointer-events-none w-full h-full border-0'
+                      }
+                    />
+                  </div>
+
+                  {/* Instant Poster Cover — zero black screen flash while YouTube buffers first frame */}
+                  <img
+                    ref={(el) => {
+                      posterOverlayRef.current = el;
+                      if (el) {
+                        el.style.opacity = isPosterShowingRef.current ? '1' : '0';
+                        delete el.dataset.fallbackApplied;
+                      }
+                    }}
+                    src={currentPosterSrc}
+                    alt=""
+                    aria-hidden="true"
+                    referrerPolicy="no-referrer"
+                    decoding="async"
+                    draggable={false}
+                    onError={(e) => {
+                      const img = e.currentTarget;
+                      if (!img.dataset.fallbackApplied) {
+                        img.dataset.fallbackApplied = '1';
+                        img.src = ARTWORK.garden;
+                      }
+                    }}
+                    style={{
+                      transition: 'opacity 140ms ease-out',
+                      ...(isVerticalShort ? youtubeShortStyle : {}),
+                    }}
+                    className={
+                      isVerticalShort
+                        ? 'pointer-events-none absolute z-[5] top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full h-full object-cover max-w-none'
+                        : 'pointer-events-none absolute z-[5] w-full aspect-video max-h-full object-cover'
+                    }
+                  />
 
                   {/* Full-Screen Kid-Safe Gesture Shield */}
                   <div

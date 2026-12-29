@@ -145,8 +145,8 @@ export function filterVideosForChild(
       return false;
     }
 
-    // 2. Strict whitelist-only enforcement
-    if (rules.whitelistOnly && !approvedChannelIds.has(video.channelId)) {
+    // 2. Strict whitelist-only enforcement (parent-imported local phone files are always allowed)
+    if (rules.whitelistOnly && !video.isLocalFile && !approvedChannelIds.has(video.channelId)) {
       return false;
     }
 

@@ -75,6 +75,8 @@ export default function App() {
   const [autoImportNotice, setAutoImportNotice] = useState<string | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
+  const historyFlushTimerRef = useRef<number | null>(null);
+  const pendingHistoryRef = useRef<AppState['history']>([]);
   const timerDirtyRef = useRef<boolean>(false);
   const vaultDirtyRef = useRef<boolean>(false);
   const [liveUsedSeconds, setLiveUsedSeconds] = useState<number>(0);
@@ -311,30 +313,89 @@ export default function App() {
     };
   }, [isKidTimerActive, activeChild?.id, activeChildLimitSec, flushTimerToVault]);
 
+  // Flush buffered watch-history entries into encrypted state when user pauses swiping or leaves Shorts
+  const flushHistoryToVault = useCallback(() => {
+    if (historyFlushTimerRef.current !== null) {
+      window.clearTimeout(historyFlushTimerRef.current);
+      historyFlushTimerRef.current = null;
+    }
+    const batch = pendingHistoryRef.current;
+    if (batch.length === 0) return;
+    pendingHistoryRef.current = [];
+    updateState((prev) => ({
+      ...prev,
+      history: [...batch.reverse(), ...prev.history].slice(0, 200),
+    }));
+  }, [updateState]);
+
+  useEffect(() => {
+    const onHideHistory = () => {
+      if (document.visibilityState === 'hidden') {
+        flushHistoryToVault();
+      }
+    };
+    document.addEventListener('visibilitychange', onHideHistory);
+    window.addEventListener('pagehide', flushHistoryToVault);
+    return () => {
+      document.removeEventListener('visibilitychange', onHideHistory);
+      window.removeEventListener('pagehide', flushHistoryToVault);
+      if (historyFlushTimerRef.current !== null) {
+        window.clearTimeout(historyFlushTimerRef.current);
+      }
+    };
+  }, [flushHistoryToVault]);
+
   const handleVideoStarted = useCallback(
     (video: VideoItem) => {
-      updateState((prev) => {
-        const child = prev.profiles.find((p) => p.id === prev.activeChildId);
-        if (!child) return prev;
-        const entry = {
-          id: `hist-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          childId: child.id,
-          childName: child.name,
-          videoId: video.id,
-          videoTitle: video.title,
-          channelName: video.channelName,
-          source: video.source,
-          watchedAt: new Date().toISOString(),
-          durationSeconds: video.durationSeconds,
-        };
-        return {
-          ...prev,
-          history: [entry, ...prev.history].slice(0, 200),
-        };
+      const snap = stateRef.current;
+      if (!snap) return;
+      const child = snap.profiles.find((p) => p.id === snap.activeChildId);
+      if (!child) return;
+
+      pendingHistoryRef.current.push({
+        id: `hist-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        childId: child.id,
+        childName: child.name,
+        videoId: video.id,
+        videoTitle: video.title,
+        channelName: video.channelName,
+        source: video.source,
+        watchedAt: new Date().toISOString(),
+        durationSeconds: video.durationSeconds,
       });
+
+      if (pendingHistoryRef.current.length > 50) {
+        pendingHistoryRef.current = pendingHistoryRef.current.slice(-50);
+      }
+
+      // Wait until swiping pauses for 3.5s before touching App state / AES-256 vault
+      if (historyFlushTimerRef.current !== null) {
+        window.clearTimeout(historyFlushTimerRef.current);
+      }
+      historyFlushTimerRef.current = window.setTimeout(() => {
+        flushHistoryToVault();
+      }, 3500);
     },
-    [updateState]
+    [flushHistoryToVault]
   );
+
+  const handleSelectVideo = useCallback((id: string) => {
+    setActiveVideoId(id);
+  }, []);
+
+  const handleOpenExplore = useCallback(() => {
+    flushHistoryToVault();
+    setActiveTab('explore');
+  }, [flushHistoryToVault]);
+
+  const handleOpenParentFromPlayer = useCallback(() => {
+    flushHistoryToVault();
+    if (parentUnlocked) {
+      setActiveTab('parent');
+    } else {
+      setPinModalPurpose('open_parent');
+    }
+  }, [flushHistoryToVault, parentUnlocked]);
 
   const handleToggleLike = useCallback(
     (videoId: string) => {
@@ -794,9 +855,14 @@ export default function App() {
         !DEMO_CHANNEL_IDS.has(c.id) &&
         c.hasMore !== false
     );
-  }, [state]);
+  }, [state?.channels, state?.offlineOnlyMode]);
+
+  const handleLoadMoreFromPlayer = useCallback(() => {
+    syncAllChannelVideos();
+  }, [syncAllChannelVideos]);
 
   const handleSelectTab = (tab: ActiveTab) => {
+    flushHistoryToVault();
     if (tab === 'parent') {
       if (parentUnlocked) {
         setActiveTab('parent');
@@ -865,7 +931,7 @@ export default function App() {
 
   if (!state || !activeChild) {
     return (
-      <div className="min-h-dvh flex items-center justify-center bg-[#F7F9FC] text-slate-700">
+      <div className="app-full-h flex items-center justify-center bg-[#F7F9FC] text-slate-700">
         <p className="text-sm font-medium">Unlocking local encrypted vault...</p>
       </div>
     );
@@ -1010,7 +1076,7 @@ export default function App() {
 
       {/* Mobile Compact Top App Bar (hidden on Shorts tab so Shorts fill the full smartphone viewport like YouTube Shorts) */}
       {activeTab !== 'shorts' && (
-        <header className="lg:hidden sticky top-0 z-30 h-[52px] shrink-0 bg-white/95 backdrop-blur-md border-b border-slate-200 px-3 flex items-center justify-between gap-3">
+        <header className="lg:hidden sticky top-0 z-30 h-[52px] shrink-0 bg-white border-b border-slate-200 px-3 flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={handleRequestChildSwitch}
@@ -1051,15 +1117,14 @@ export default function App() {
             isLocked={Boolean(lockReason) || Boolean(pinModalPurpose)}
             hasMoreVideos={hasMoreYouTubeVideos}
             isLoadingMore={Boolean(loadingMoreChannelId)}
-            onLoadMore={() => syncAllChannelVideos()}
-            onSelectVideo={(id) => setActiveVideoId(id)}
+            onLoadMore={handleLoadMoreFromPlayer}
+            onSelectVideo={handleSelectVideo}
             onToggleLike={handleToggleLike}
             onToggleDownload={handleToggleDownload}
-            onWatchSecondTick={() => {}}
             onVideoStarted={handleVideoStarted}
-            onOpenExplore={() => setActiveTab('explore')}
+            onOpenExplore={handleOpenExplore}
             onOpenChildSwitcher={handleRequestChildSwitch}
-            onOpenParentControls={() => handleSelectTab('parent')}
+            onOpenParentControls={handleOpenParentFromPlayer}
           />
         )}
 
@@ -1134,7 +1199,7 @@ export default function App() {
       {activeTab !== 'shorts' && (
         <nav
           aria-label="Mobile navigation"
-          className="lg:hidden shrink-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
+          className="lg:hidden shrink-0 z-30 bg-white border-t border-slate-200 pb-safe"
         >
           <div className="grid grid-cols-4 h-16 items-center">
             {navDestinations.map((dest) => {
@@ -1160,7 +1225,7 @@ export default function App() {
       {/* Toddler-Friendly Child Profile Switcher Bottom Sheet / Modal */}
       {childSwitcherOpen && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="fixed inset-0 z-50 bg-slate-950/60 flex items-end sm:items-center justify-center p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-label="Choose who is watching"
@@ -1182,15 +1247,18 @@ export default function App() {
             <div className="grid grid-cols-2 gap-3">
               {state.profiles.map((child) => {
                 const selected = child.id === activeChild.id;
+                const usedSec = selected ? liveUsedSeconds : child.usedSecondsToday;
                 const minsLeft = Math.max(
                   0,
-                  Math.ceil((child.dailyLimitMinutes * 60 - child.usedSecondsToday) / 60)
+                  Math.ceil((child.dailyLimitMinutes * 60 - usedSec) / 60)
                 );
                 return (
                   <button
                     key={child.id}
                     type="button"
                     onClick={() => {
+                      flushHistoryToVault();
+                      flushTimerToVault();
                       updateState((prev) => ({ ...prev, activeChildId: child.id }));
                       setChildSwitcherOpen(false);
                     }}

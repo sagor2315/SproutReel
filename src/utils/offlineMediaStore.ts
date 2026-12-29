@@ -189,11 +189,12 @@ export async function generateVideoPosterBlob(file: Blob): Promise<{
       window.clearTimeout(timeout);
       const dur = Number.isFinite(video.duration) && video.duration > 0 ? Math.round(video.duration) : 45;
       try {
-        const w = Math.min(480, video.videoWidth || 320);
-        const h = Math.min(640, video.videoHeight || 240);
+        const rawW = video.videoWidth || 320;
+        const rawH = video.videoHeight || 240;
+        const scale = Math.min(1, 480 / rawW, 640 / rawH);
         const canvas = document.createElement('canvas');
-        canvas.width = Math.max(160, w);
-        canvas.height = Math.max(160, h);
+        canvas.width = Math.max(120, Math.round(rawW * scale));
+        canvas.height = Math.max(120, Math.round(rawH * scale));
         const ctx = canvas.getContext('2d');
         if (!ctx) {
           finish(null, dur);
