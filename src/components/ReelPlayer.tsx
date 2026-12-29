@@ -16,8 +16,10 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { ChildProfile, VideoItem } from '../types';
+import { ARTWORK } from '../data/seedData';
 import { AGE_GROUP_LABELS, SOURCE_LABELS, formatDuration } from '../utils/contentFilter';
 import { playSoftNote, playStarChime, playTapChime } from '../utils/audioPlayer';
+import { getOfflineArtworkBlob, getOfflineVideoBlob } from '../utils/offlineMediaStore';
 import { ChildAvatar } from './ChildAvatar';
 
 interface ReelPlayerProps {
@@ -40,74 +42,102 @@ interface ReelPlayerProps {
   onLoadMore?: () => void;
 }
 
-const SLIDE_EASE = 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)';
-const SLIDE_DURATION_MS = 260;
+const SLIDE_EASE = 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)';
+const SLIDE_DURATION_MS = 240;
 
-/** Lightweight full-bleed adjacent reel slide preview so swiping never reveals black gaps */
-const PreviewSlide: React.FC<{ video: VideoItem; stageSize: { width: number; height: number } }> = ({
-  video,
-  stageSize,
-}) => {
-  const isVerticalShort =
-    video.isShort === true || video.sourceUrl.includes('/shorts/');
+/** Resolves cached IndexedDB poster blob when offline, falling back to video.artworkUrl */
+function useResolvedPoster(video: VideoItem | null): string {
+  const fallback = video?.artworkUrl || ARTWORK.garden;
+  const [src, setSrc] = useState<string>(fallback);
 
-  const frameStyle: React.CSSProperties | undefined = (() => {
-    if (!isVerticalShort || !stageSize.width || !stageSize.height) return undefined;
-    const { width: W, height: H } = stageSize;
-    const nativeRatio = 9 / 16;
-    const stageRatio = W / H;
-    if (stageRatio <= nativeRatio) {
-      return { width: `${Math.ceil(H * nativeRatio)}px`, height: `${H}px` };
+  useEffect(() => {
+    let active = true;
+    let objUrl: string | null = null;
+    if (!video) {
+      setSrc(ARTWORK.garden);
+      return;
     }
-    const maxAllowedH = Math.ceil(H * 1.06);
-    const iframeH = Math.min(Math.ceil(W / nativeRatio), maxAllowedH);
-    return { width: `${Math.ceil(iframeH * nativeRatio)}px`, height: `${iframeH}px` };
-  })();
-
-  return (
-    <div className="relative w-full h-full overflow-hidden bg-slate-950 flex items-center justify-center">
-      <img
-        src={video.artworkUrl}
-        alt=""
-        aria-hidden="true"
-        referrerPolicy="no-referrer"
-        decoding="async"
-        loading="eager"
-        draggable={false}
-        onError={(e) => {
-          const img = e.currentTarget;
-          if (!img.dataset.fallbackApplied) {
-            img.dataset.fallbackApplied = '1';
-            img.src = '/src/assets/images/reel_alphabet_garden_1795774223198.jpg';
-          }
-        }}
-        className="pointer-events-none absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-65"
-      />
-      <img
-        src={video.artworkUrl}
-        alt=""
-        aria-hidden="true"
-        referrerPolicy="no-referrer"
-        decoding="async"
-        loading="eager"
-        draggable={false}
-        onError={(e) => {
-          const img = e.currentTarget;
-          if (!img.dataset.fallbackApplied) {
-            img.dataset.fallbackApplied = '1';
-            img.src = '/src/assets/images/reel_alphabet_garden_1795774223198.jpg';
-          }
-        }}
-        style={isVerticalShort ? frameStyle : undefined}
-        className={
-          isVerticalShort
-            ? 'pointer-events-none relative w-full h-full object-cover max-w-none'
-            : 'pointer-events-none relative w-full aspect-video max-h-full object-cover shadow-2xl'
+    if (video.hasLocalVideoBlob || video.downloaded) {
+      getOfflineArtworkBlob(video.id).then((blob) => {
+        if (!active) return;
+        if (blob) {
+          objUrl = URL.createObjectURL(blob);
+          setSrc(objUrl);
+        } else {
+          setSrc(video.artworkUrl || ARTWORK.garden);
         }
-      />
-    </div>
-  );
-};
+      });
+    } else {
+      setSrc(video.artworkUrl || ARTWORK.garden);
+    }
+
+    return () => {
+      active = false;
+      if (objUrl) URL.revokeObjectURL(objUrl);
+    };
+  }, [video?.id, video?.hasLocalVideoBlob, video?.downloaded, video?.artworkUrl]);
+
+  return src;
+}
+
+/**
+ * Ultra-lightweight adjacent reel preview slide.
+ * Zero CSS Gaussian blur() filters so even old Android 10 GPUs swipe at 60fps.
+ */
+const PreviewSlide: React.FC<{ video: VideoItem; stageSize: { width: number; height: number } }> =
+  React.memo(({ video, stageSize }) => {
+    const posterSrc = useResolvedPoster(video);
+    const isVerticalShort =
+      video.isShort === true || video.sourceUrl.includes('/shorts/');
+
+    const frameStyle: React.CSSProperties | undefined = (() => {
+      if (!isVerticalShort || !stageSize.width || !stageSize.height) return undefined;
+      const { width: W, height: H } = stageSize;
+      const nativeRatio = 9 / 16;
+      const stageRatio = W / H;
+      if (stageRatio <= nativeRatio) {
+        return { width: `${Math.ceil(H * nativeRatio)}px`, height: `${H}px` };
+      }
+      const maxAllowedH = Math.ceil(H * 1.06);
+      const iframeH = Math.min(Math.ceil(W / nativeRatio), maxAllowedH);
+      return { width: `${Math.ceil(iframeH * nativeRatio)}px`, height: `${iframeH}px` };
+    })();
+
+    return (
+      <div
+        className="relative w-full h-full overflow-hidden flex items-center justify-center gpu-slide"
+        style={{
+          background:
+            'radial-gradient(circle at 50% 45%, #1e293b 0%, #090d16 70%, #020617 100%)',
+        }}
+      >
+        <img
+          src={posterSrc}
+          alt=""
+          aria-hidden="true"
+          referrerPolicy="no-referrer"
+          decoding="async"
+          loading="eager"
+          draggable={false}
+          onError={(e) => {
+            const img = e.currentTarget;
+            if (!img.dataset.fallbackApplied) {
+              img.dataset.fallbackApplied = '1';
+              img.src = ARTWORK.garden;
+            }
+          }}
+          style={isVerticalShort ? frameStyle : undefined}
+          className={
+            isVerticalShort
+              ? 'pointer-events-none relative w-full h-full object-cover max-w-none'
+              : 'pointer-events-none relative w-full aspect-video max-h-full object-cover'
+          }
+        />
+      </div>
+    );
+  });
+
+PreviewSlide.displayName = 'PreviewSlide';
 
 export const ReelPlayer: React.FC<ReelPlayerProps> = ({
   videos,
@@ -132,7 +162,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     0,
     videos.findIndex((v) => v.id === activeVideoId)
   );
-  const currentVideo = videos[currentIndex] ?? videos[0];
+  const currentVideo = videos[currentIndex] ?? videos[0] ?? null;
   const prevVideo =
     videos.length > 1
       ? videos[(currentIndex - 1 + videos.length) % videos.length]
@@ -140,10 +170,12 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
   const nextVideo =
     videos.length > 1 ? videos[(currentIndex + 1) % videos.length] : null;
 
+  const currentPosterSrc = useResolvedPoster(currentVideo);
+
   const [isPlaying, setIsPlaying] = useState(true);
   const [isMuted, setIsMuted] = useState(true);
   const [iframeInitialMuted, setIframeInitialMuted] = useState(true);
-  const [elapsedSec, setElapsedSec] = useState(0);
+  const [localVideoObjectUrl, setLocalVideoObjectUrl] = useState<string | null>(null);
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
@@ -154,6 +186,9 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const nativeVideoRef = useRef<HTMLVideoElement | null>(null);
+  const progressBarRef = useRef<HTMLDivElement | null>(null);
+  const elapsedSecRef = useRef<number>(0);
 
   const isMutedRef = useRef<boolean>(isMuted);
   const isPlayingRef = useRef<boolean>(isPlaying);
@@ -189,13 +224,42 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     videosLenRef.current = videos.length;
   }, [videos.length]);
 
-  // Immediately snap the 3-slide track back to center (0px) BEFORE paint whenever the active video commits
+  // Load real local binary video Blob from IndexedDB when playing an offline-saved MP4/WebM file
+  useEffect(() => {
+    let active = true;
+    let objUrl: string | null = null;
+    if (!currentVideo?.hasLocalVideoBlob) {
+      setLocalVideoObjectUrl(null);
+      return;
+    }
+
+    getOfflineVideoBlob(currentVideo.id).then((blob) => {
+      if (!active) return;
+      if (blob) {
+        objUrl = URL.createObjectURL(blob);
+        setLocalVideoObjectUrl(objUrl);
+      } else {
+        setLocalVideoObjectUrl(null);
+      }
+    });
+
+    return () => {
+      active = false;
+      if (objUrl) URL.revokeObjectURL(objUrl);
+    };
+  }, [currentVideo?.id, currentVideo?.hasLocalVideoBlob]);
+
+  // Immediately snap the 3-slide track back to center BEFORE paint whenever active video commits
   useLayoutEffect(() => {
     const track = trackRef.current;
     if (track) {
       track.style.transition = 'none';
       track.style.transform = 'translate3d(0, 0, 0)';
     }
+    if (progressBarRef.current) {
+      progressBarRef.current.style.width = '0%';
+    }
+    elapsedSecRef.current = 0;
     isAnimatingRef.current = false;
   }, [currentVideo?.id]);
 
@@ -207,7 +271,6 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     };
   }, []);
 
-  // Send safe postMessage commands to YouTube player without exposing YouTube's clickable UI
   const sendYouTubeCommand = useCallback((func: string, args: unknown[] = []) => {
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
@@ -221,7 +284,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     }
   }, []);
 
-  // Measure exact video theater container so YouTube Shorts scale cleanly like native YouTube Shorts
+  // Measure video stage container
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -232,14 +295,21 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
       }
     };
     updateSize();
-    const ro = new ResizeObserver(updateSize);
-    ro.observe(el);
-    return () => ro.disconnect();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(updateSize);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', updateSize);
+    return () => window.removeEventListener('resize', updateSize);
   }, []);
 
-  // Reset playback timer when switching video
+  // Reset playback state when switching video
   useEffect(() => {
-    setElapsedSec(0);
+    elapsedSecRef.current = 0;
+    if (progressBarRef.current) {
+      progressBarRef.current.style.width = '0%';
+    }
     setIsPlaying(true);
     setIframeInitialMuted(isMutedRef.current);
     noteIndexRef.current = 0;
@@ -250,16 +320,29 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     }
   }, [currentVideo?.id, activeChild.id, offlineOnlyMode]);
 
-  // Pause YouTube video immediately when daily timer / bedtime lock activates
+  const useLocalVideo = Boolean(currentVideo?.hasLocalVideoBlob && localVideoObjectUrl);
+  const useYouTubeEmbed = Boolean(
+    !useLocalVideo &&
+      currentVideo?.youtubeId &&
+      /^[A-Za-z0-9_-]{11}$/.test(currentVideo.youtubeId) &&
+      !offlineOnlyMode
+  );
+
+  // Sync play/pause & mute state cleanly with native <video> & YouTube iframe
   useEffect(() => {
     if (isLocked) {
       sendYouTubeCommand('pauseVideo');
+      nativeVideoRef.current?.pause();
     } else if (isPlayingRef.current) {
       sendYouTubeCommand('playVideo');
+      const vid = nativeVideoRef.current;
+      if (vid && useLocalVideo) {
+        vid.play().catch(() => {});
+      }
     }
-  }, [isLocked, sendYouTubeCommand]);
+  }, [isLocked, useLocalVideo, sendYouTubeCommand]);
 
-  // Auto-load next batch of YouTube Shorts/videos when swiping near end of current queue
+  // Auto-load next batch of YouTube Shorts/videos when swiping near end of queue
   useEffect(() => {
     if (
       !offlineOnlyMode &&
@@ -273,28 +356,23 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     }
   }, [currentIndex, videos.length, hasMoreVideos, isLoadingMore, offlineOnlyMode, onLoadMore]);
 
-  const useYouTubeEmbed = Boolean(
-    currentVideo?.youtubeId &&
-      /^[A-Za-z0-9_-]{11}$/.test(currentVideo.youtubeId) &&
-      !offlineOnlyMode
-  );
-
-  // Playback progress & screen time tick (every 1s)
+  // Zero-rerender progress bar updater (updates DOM width directly instead of calling setState every second!)
   useEffect(() => {
-    if (!currentVideo || !isPlaying || isLocked) return;
+    if (!currentVideo || !isPlaying || isLocked || useLocalVideo) return;
 
     const timer = window.setInterval(() => {
       onWatchSecondTick(currentVideo);
-      setElapsedSec((prev) => {
-        const next = prev + 1;
-        if (next >= currentVideo.durationSeconds) {
-          return 0; // Seamless loop like Shorts/Reels
-        }
-        return next;
-      });
+      const next = elapsedSecRef.current + 1;
+      elapsedSecRef.current = next >= currentVideo.durationSeconds ? 0 : next;
+      if (progressBarRef.current) {
+        const pct = Math.min(
+          100,
+          (elapsedSecRef.current / Math.max(1, currentVideo.durationSeconds)) * 100
+        );
+        progressBarRef.current.style.width = `${pct}%`;
+      }
 
-      // Play gentle offline xylophone melody when unmuted & not inside YouTube iframe
-      if (!isMuted && !useYouTubeEmbed && currentVideo.melodyNotes.length > 0) {
+      if (!isMutedRef.current && !useYouTubeEmbed && currentVideo.melodyNotes.length > 0) {
         const note =
           currentVideo.melodyNotes[noteIndexRef.current % currentVideo.melodyNotes.length];
         noteIndexRef.current += 1;
@@ -303,12 +381,18 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     }, 1000);
 
     return () => window.clearInterval(timer);
-  }, [currentVideo, isPlaying, isLocked, isMuted, useYouTubeEmbed, onWatchSecondTick]);
+  }, [currentVideo, isPlaying, isLocked, useLocalVideo, useYouTubeEmbed, onWatchSecondTick]);
 
   const togglePlayPause = useCallback(() => {
     setIsPlaying((prev) => {
       const next = !prev;
-      if (useYouTubeEmbed) {
+      if (useLocalVideo && nativeVideoRef.current) {
+        if (next) {
+          nativeVideoRef.current.play().catch(() => {});
+        } else {
+          nativeVideoRef.current.pause();
+        }
+      } else if (useYouTubeEmbed) {
         sendYouTubeCommand(next ? 'playVideo' : 'pauseVideo');
         if (next && !isMutedRef.current) {
           sendYouTubeCommand('unMute');
@@ -316,12 +400,17 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
       }
       return next;
     });
-  }, [useYouTubeEmbed, sendYouTubeCommand]);
+  }, [useLocalVideo, useYouTubeEmbed, sendYouTubeCommand]);
 
   const toggleMute = useCallback(() => {
     setIsMuted((prev) => {
       const nextMuted = !prev;
-      if (useYouTubeEmbed) {
+      if (useLocalVideo && nativeVideoRef.current) {
+        nativeVideoRef.current.muted = nextMuted;
+        if (!nextMuted && isPlayingRef.current) {
+          nativeVideoRef.current.play().catch(() => {});
+        }
+      } else if (useYouTubeEmbed) {
         sendYouTubeCommand(nextMuted ? 'mute' : 'unMute');
         if (!nextMuted && isPlayingRef.current) {
           sendYouTubeCommand('playVideo');
@@ -330,7 +419,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
       if (!nextMuted) playTapChime();
       return nextMuted;
     });
-  }, [useYouTubeEmbed, sendYouTubeCommand]);
+  }, [useLocalVideo, useYouTubeEmbed, sendYouTubeCommand]);
 
   const snapBackToCenter = useCallback(() => {
     const track = trackRef.current;
@@ -339,7 +428,6 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     track.style.transform = 'translate3d(0, 0, 0)';
   }, []);
 
-  // Full-height YouTube Shorts / Facebook Reels vertical slide transition
   const triggerSlide = useCallback(
     (direction: 'next' | 'prev') => {
       if (isAnimatingRef.current || videos.length <= 1 || isLockedRef.current) {
@@ -355,6 +443,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
       if (!targetVideo) return;
 
       isAnimatingRef.current = true;
+      nativeVideoRef.current?.pause();
       if (!isMutedRef.current) playTapChime();
 
       const track = trackRef.current;
@@ -379,7 +468,6 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
   const goNext = useCallback(() => triggerSlide('next'), [triggerSlide]);
   const goPrev = useCallback(() => triggerSlide('prev'), [triggerSlide]);
 
-  // Keyboard navigation
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isLocked) return;
@@ -428,15 +516,15 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     const deltaY = currentDeltaYRef.current;
     const moved = maxDragDistanceRef.current;
     const elapsedMs = Math.max(1, Date.now() - gestureStartTimeRef.current);
-    const velocityY = Math.abs(deltaY) / elapsedMs; // px/ms
+    const velocityY = Math.abs(deltaY) / elapsedMs;
     const stageH = stageRef.current?.clientHeight || window.innerHeight || 700;
-    const distanceThreshold = Math.min(stageH * 0.16, 110);
+    const distanceThreshold = Math.min(stageH * 0.14, 96);
 
     const canSwipe = videosLenRef.current > 1;
     const shouldAdvance =
-      canSwipe && (deltaY <= -distanceThreshold || (deltaY <= -30 && velocityY >= 0.3));
+      canSwipe && (deltaY <= -distanceThreshold || (deltaY <= -28 && velocityY >= 0.28));
     const shouldGoBack =
-      canSwipe && (deltaY >= distanceThreshold || (deltaY >= 30 && velocityY >= 0.3));
+      canSwipe && (deltaY >= distanceThreshold || (deltaY >= 28 && velocityY >= 0.28));
 
     isDraggingRef.current = false;
     activePointerIdRef.current = null;
@@ -457,7 +545,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     }
   }, []);
 
-  // Native non-passive touch listeners for true 1:1 60fps YouTube Shorts / Facebook Reels finger tracking
+  // Native non-passive touch listeners: zero React re-renders during drag for 60fps on Android 10!
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -485,7 +573,6 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
       const deltaX =
         gestureStartXRef.current !== null ? touch.clientX - gestureStartXRef.current : 0;
 
-      // Prevent browser scroll / pull-to-refresh while dragging vertically
       if (Math.abs(deltaY) >= Math.abs(deltaX) * 0.5 && e.cancelable) {
         e.preventDefault();
       }
@@ -496,12 +583,11 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
         Math.hypot(deltaX, deltaY)
       );
 
-      // True 1:1 full-height tracking when multiple videos exist; elastic resistance when only 1 video
       const stageH = el.clientHeight || window.innerHeight || 700;
       const visualOffset =
         videosLenRef.current > 1
           ? Math.max(-stageH, Math.min(stageH, deltaY))
-          : Math.max(-90, Math.min(90, deltaY * 0.22));
+          : Math.max(-85, Math.min(85, deltaY * 0.22));
       setTrackOffsetImmediate(visualOffset);
     };
 
@@ -530,7 +616,6 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     };
   }, [finishSwipeGesture, currentVideo?.id]);
 
-  // Pointer drag support for desktop mouse / trackpad / stylus
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === 'touch' || isAnimatingRef.current || isLockedRef.current) return;
     if ((e.target as HTMLElement).closest('button, a')) return;
@@ -571,7 +656,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     const visualOffset =
       videosLenRef.current > 1
         ? Math.max(-stageH, Math.min(stageH, deltaY))
-        : Math.max(-90, Math.min(90, deltaY * 0.22));
+        : Math.max(-85, Math.min(85, deltaY * 0.22));
     setTrackOffsetImmediate(visualOffset);
   };
 
@@ -611,7 +696,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
       onToggleDownload(currentVideo.id);
       setDownloadingId(null);
       if (!isMuted) playStarChime();
-    }, 450);
+    }, 250);
   };
 
   const handleLikeTap = () => {
@@ -619,7 +704,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
     onToggleLike(currentVideo.id);
     setHeartPulse(true);
     if (!isMuted) playStarChime();
-    setTimeout(() => setHeartPulse(false), 320);
+    setTimeout(() => setHeartPulse(false), 260);
   };
 
   if (!currentVideo) {
@@ -632,7 +717,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
           <h2 className="text-2xl font-bold text-slate-900">No videos ready right now</h2>
           <p className="text-sm text-slate-600 leading-relaxed">
             {offlineOnlyMode
-              ? 'Offline-Only Travel Mode is active, and no videos for this child’s age group are downloaded yet. Switch off Offline Mode or download videos first.'
+              ? 'Offline-Only Travel Mode is active, and no videos for this child’s age group are downloaded yet. Add MP4 videos from your phone or switch off Offline Mode.'
               : 'No whitelisted channels match this child’s age filter. Ask a parent to approve a channel in Parent Controls.'}
           </p>
           <button
@@ -648,10 +733,6 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
   }
 
   const isLiked = currentVideo.likedByChildIds.includes(activeChild.id);
-  const progressPct = Math.min(
-    100,
-    (elapsedSec / Math.max(1, currentVideo.durationSeconds)) * 100
-  );
   const isVerticalShort =
     currentVideo.isShort === true || currentVideo.sourceUrl.includes('/shorts/');
 
@@ -680,7 +761,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
   return (
     <div className="flex-1 flex flex-col lg:flex-row items-stretch justify-center gap-6 lg:px-8 lg:py-5 h-full min-h-0">
       {/* Main Full-Viewport Vertical Shorts / Reels Swipe Theater */}
-      <div className="relative flex-1 min-h-0 lg:flex-none lg:w-[420px] xl:w-[445px] lg:h-[calc(100dvh-2.5rem)] lg:max-h-[860px] mx-auto w-full flex items-center justify-center">
+      <div className="relative flex-1 min-h-0 lg:flex-none lg:w-[420px] xl:w-[445px] lg:h-[calc(100vh-2.5rem)] lg:max-h-[860px] mx-auto w-full flex items-center justify-center">
         <div
           ref={stageRef}
           onPointerDown={handlePointerDown}
@@ -691,19 +772,18 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
           style={{
             touchAction: 'none',
             overscrollBehaviorY: 'none',
+            background:
+              'radial-gradient(circle at 50% 45%, #1e293b 0%, #090d16 70%, #020617 100%)',
           }}
-          className="relative w-full h-full lg:rounded-[32px] overflow-hidden bg-slate-950 shadow-2xl border-0 lg:border lg:border-slate-200 select-none touch-none"
+          className="relative w-full h-full lg:rounded-[32px] overflow-hidden border-0 lg:border lg:border-slate-200 select-none touch-none"
         >
           {/* 3-Slide Continuous Vertical Feed Track (Prev above, Active center, Next below) */}
           <div
             ref={trackRef}
-            style={{
-              transform: 'translate3d(0, 0, 0)',
-              willChange: 'transform',
-            }}
-            className="absolute inset-0 w-full h-full"
+            style={{ transform: 'translate3d(0, 0, 0)' }}
+            className="absolute inset-0 w-full h-full gpu-track"
           >
-            {/* Previous Reel Preview (directly above viewport at -100%) */}
+            {/* Previous Reel Preview */}
             {prevVideo && (
               <div
                 aria-hidden="true"
@@ -713,19 +793,56 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
               </div>
             )}
 
-            {/* Active Live Reel (centered at 0%) */}
-            <div className="relative w-full h-full overflow-hidden bg-slate-950">
-              {useYouTubeEmbed && currentVideo.youtubeId ? (
-                <div className="relative w-full h-full overflow-hidden bg-slate-950 flex items-center justify-center">
-                  {/* Soft ambient blurred backdrop — zero harsh black bars on any device aspect ratio */}
-                  <img
-                    src={currentVideo.artworkUrl}
-                    alt=""
-                    aria-hidden="true"
-                    referrerPolicy="no-referrer"
-                    className="pointer-events-none absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-60"
+            {/* Active Live Reel */}
+            <div className="relative w-full h-full overflow-hidden gpu-slide">
+              {useLocalVideo && localVideoObjectUrl ? (
+                /* Native HTML5 Offline MP4/WebM Player — zero internet, zero lag on Android 10! */
+                <div className="relative w-full h-full flex items-center justify-center bg-slate-950">
+                  <video
+                    ref={nativeVideoRef}
+                    key={currentVideo.id}
+                    src={localVideoObjectUrl}
+                    poster={currentPosterSrc}
+                    autoPlay={!isLocked}
+                    loop
+                    playsInline
+                    muted={isMuted}
+                    preload="auto"
+                    onTimeUpdate={(e) => {
+                      const vid = e.currentTarget;
+                      if (progressBarRef.current && vid.duration > 0) {
+                        progressBarRef.current.style.width = `${Math.min(
+                          100,
+                          (vid.currentTime / vid.duration) * 100
+                        )}%`;
+                      }
+                    }}
+                    className="pointer-events-none w-full h-full object-contain bg-black"
                   />
 
+                  <div
+                    aria-hidden="true"
+                    style={{ touchAction: 'none' }}
+                    className="absolute inset-0 z-10 cursor-pointer touch-none"
+                  />
+
+                  {!isPlaying && (
+                    <div className="pointer-events-none absolute inset-0 z-[15] flex items-center justify-center bg-black/50">
+                      <div className="w-20 h-20 rounded-full bg-white text-sky-600 flex items-center justify-center">
+                        <Play className="w-10 h-10 fill-current ml-1" />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : useYouTubeEmbed && currentVideo.youtubeId ? (
+                /* 100% Kid-Locked YouTube Embed — NO blur-2xl GPU hog for fast Android 10 rendering */
+                <div
+                  className="relative w-full h-full overflow-hidden flex items-center justify-center"
+                  style={{
+                    background:
+                      'radial-gradient(circle at 50% 45%, #1e293b 0%, #090d16 70%, #020617 100%)',
+                  }}
+                >
                   {isVerticalShort ? (
                     <iframe
                       ref={iframeRef}
@@ -745,7 +862,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
                       className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full h-full border-0 max-w-none"
                     />
                   ) : (
-                    <div className="relative z-0 w-full aspect-video max-h-full bg-black shadow-2xl overflow-hidden">
+                    <div className="relative z-0 w-full aspect-video max-h-full bg-black overflow-hidden">
                       <iframe
                         ref={iframeRef}
                         key={currentVideo.youtubeId}
@@ -765,45 +882,44 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
                     </div>
                   )}
 
-                  {/* Full-Screen Kid-Safe Gesture Shield: blocks ALL clicks to YouTube & enables smooth swipe + tap anywhere */}
+                  {/* Full-Screen Kid-Safe Gesture Shield */}
                   <div
                     aria-hidden="true"
                     style={{ touchAction: 'none' }}
                     className="absolute inset-0 z-10 cursor-pointer touch-none"
                   />
 
-                  {/* Frosted Pause Curtain: completely hides YouTube's paused recommendation cards */}
+                  {/* Opaque dark pause curtain (zero blur filter cost, completely hides YouTube pause cards) */}
                   {!isPlaying && (
-                    <div className="pointer-events-none absolute inset-0 z-[15] flex items-center justify-center bg-slate-950/45 backdrop-blur-md transition-opacity">
-                      <div className="w-20 h-20 rounded-full bg-white/95 text-sky-600 shadow-2xl flex items-center justify-center">
+                    <div className="pointer-events-none absolute inset-0 z-[15] flex items-center justify-center bg-slate-950/80">
+                      <div className="w-20 h-20 rounded-full bg-white text-sky-600 flex items-center justify-center">
                         <Play className="w-10 h-10 fill-current ml-1" />
                       </div>
                     </div>
                   )}
                 </div>
               ) : (
+                /* Offline Storybook Reel — smooth lightweight playback */
                 <div className="relative w-full h-full cursor-pointer overflow-hidden bg-slate-900">
                   <img
-                    src={currentVideo.artworkUrl}
+                    src={currentPosterSrc}
                     alt={currentVideo.title}
                     referrerPolicy="no-referrer"
+                    decoding="async"
                     draggable={false}
                     onError={(e) => {
                       const img = e.currentTarget;
                       if (!img.dataset.fallbackApplied) {
                         img.dataset.fallbackApplied = '1';
-                        img.src = '/src/assets/images/reel_alphabet_garden_1795774223198.jpg';
+                        img.src = ARTWORK.garden;
                       }
                     }}
-                    className={`w-full h-full object-cover object-center ${
-                      isPlaying ? 'animate-storybook-pan' : 'animate-storybook-paused'
-                    }`}
+                    className="w-full h-full object-cover object-center"
                   />
 
-                  {/* Center Play Indicator when Paused */}
                   {!isPlaying && (
-                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25 backdrop-blur-[2px]">
-                      <div className="w-20 h-20 rounded-full bg-white/95 text-sky-600 shadow-2xl flex items-center justify-center">
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/50">
+                      <div className="w-20 h-20 rounded-full bg-white text-sky-600 flex items-center justify-center">
                         <Play className="w-10 h-10 fill-current ml-1" />
                       </div>
                     </div>
@@ -812,7 +928,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
               )}
             </div>
 
-            {/* Next Reel Preview (directly below viewport at +100%) */}
+            {/* Next Reel Preview */}
             {nextVideo && (
               <div
                 aria-hidden="true"
@@ -823,7 +939,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
             )}
           </div>
 
-          {/* Ultra-Minimal Floating Corner Controls (NO top header bar, NO bottom footer bar) */}
+          {/* Ultra-Minimal Floating Corner Controls (NO backdrop-blur for 60fps Android 10!) */}
           <div
             style={{ top: 'max(env(safe-area-inset-top), 0.75rem)' }}
             className="lg:hidden absolute left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none"
@@ -833,7 +949,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
                 type="button"
                 onClick={onOpenExplore}
                 aria-label="Back to library"
-                className="w-10 h-10 rounded-full bg-black/35 hover:bg-black/55 backdrop-blur-md text-white flex items-center justify-center transition-colors"
+                className="w-10 h-10 rounded-full bg-black/55 border border-white/15 active:bg-black/75 text-white flex items-center justify-center"
               >
                 <ChevronLeft className="w-5 h-5" />
               </button>
@@ -842,7 +958,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
                 type="button"
                 onClick={onOpenChildSwitcher}
                 aria-label="Switch child profile"
-                className="h-10 pl-1 pr-2.5 rounded-full bg-black/35 hover:bg-black/55 backdrop-blur-md text-white flex items-center gap-1.5 transition-colors"
+                className="h-10 pl-1 pr-2.5 rounded-full bg-black/55 border border-white/15 active:bg-black/75 text-white flex items-center gap-1.5"
               >
                 <ChildAvatar avatarId={activeChild.avatarId} size="sm" />
                 <span className="text-xs font-bold max-w-[68px] truncate">
@@ -855,22 +971,23 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
               type="button"
               onClick={onOpenParentControls}
               aria-label="Remaining screen time and parent controls"
-              className="pointer-events-auto h-10 px-3 rounded-full bg-black/35 hover:bg-black/55 backdrop-blur-md text-white text-xs font-mono tabular-nums font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              className="pointer-events-auto h-10 px-3 rounded-full bg-black/55 border border-white/15 active:bg-black/75 text-white text-xs font-mono tabular-nums font-bold flex items-center gap-1.5 whitespace-nowrap"
             >
               <Clock className="w-3.5 h-3.5 text-sky-300" />
               <span>{remainingMinutes}m</span>
             </button>
           </div>
 
-          {/* Subtle Bottom Playback Progress Line (pinned flush to edge just like YouTube Shorts / FB Reels) */}
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-[2.5px] bg-white/20">
+          {/* Subtle Bottom Playback Progress Line (updated directly via ref, zero React re-renders) */}
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-[2.5px] bg-white/25">
             <div
-              className="h-full bg-white/95 transition-all duration-300"
-              style={{ width: `${progressPct}%` }}
+              ref={progressBarRef}
+              className="h-full bg-white/95"
+              style={{ width: '0%' }}
             />
           </div>
 
-          {/* Clean Right-Side Translucent Vertical Controls (YouTube Shorts / Facebook Reels ergonomics) */}
+          {/* Clean Right-Side Vertical Controls (zero backdrop-blur GPU stall!) */}
           <div
             style={{ bottom: 'max(env(safe-area-inset-bottom), 1.25rem)' }}
             className="absolute right-2.5 sm:right-3 z-20 flex flex-col items-center gap-2.5 sm:gap-3"
@@ -880,7 +997,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
               onClick={goPrev}
               aria-label="Previous video"
               disabled={videos.length <= 1}
-              className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-black/35 hover:bg-black/55 backdrop-blur-md active:scale-95 text-white shadow-lg flex items-center justify-center transition-all disabled:opacity-35"
+              className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-black/55 border border-white/15 active:scale-95 text-white flex items-center justify-center disabled:opacity-35"
             >
               <ChevronUp className="w-6 h-6" />
             </button>
@@ -889,7 +1006,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
               type="button"
               onClick={togglePlayPause}
               aria-label={isPlaying ? 'Pause video' : 'Play video'}
-              className="w-12 h-12 sm:w-13 sm:h-13 rounded-full bg-black/40 hover:bg-black/60 backdrop-blur-md active:scale-95 text-white shadow-lg flex items-center justify-center transition-all"
+              className="w-12 h-12 sm:w-13 sm:h-13 rounded-full bg-black/65 border border-white/20 active:scale-95 text-white flex items-center justify-center"
             >
               {isPlaying ? (
                 <Pause className="w-6 h-6" />
@@ -902,10 +1019,10 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
               type="button"
               onClick={toggleMute}
               aria-label={isMuted ? 'Turn sound on' : 'Mute sound'}
-              className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full backdrop-blur-md active:scale-95 shadow-lg flex items-center justify-center transition-all ${
+              className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full border border-white/15 active:scale-95 flex items-center justify-center ${
                 isMuted
-                  ? 'bg-black/35 text-white hover:bg-black/55'
-                  : 'bg-emerald-500/90 text-white hover:bg-emerald-500'
+                  ? 'bg-black/55 text-white'
+                  : 'bg-emerald-600 text-white border-emerald-400/40'
               }`}
             >
               {isMuted ? (
@@ -919,12 +1036,12 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
               type="button"
               onClick={handleLikeTap}
               aria-label={isLiked ? 'Remove favorite' : 'Favorite video'}
-              className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full backdrop-blur-md active:scale-95 shadow-lg flex items-center justify-center transition-all ${
-                heartPulse ? 'scale-115' : ''
+              className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full border active:scale-95 flex items-center justify-center transition-transform ${
+                heartPulse ? 'scale-110' : ''
               } ${
                 isLiked
-                  ? 'bg-amber-400/95 text-slate-950'
-                  : 'bg-black/35 text-white hover:bg-black/55'
+                  ? 'bg-amber-400 text-slate-950 border-amber-300'
+                  : 'bg-black/55 text-white border-white/15'
               }`}
             >
               <Heart className={`w-5 h-5 ${isLiked ? 'fill-current' : ''}`} />
@@ -934,10 +1051,10 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
               type="button"
               onClick={handleDownloadTap}
               aria-label={currentVideo.downloaded ? 'Saved offline' : 'Download for offline travel'}
-              className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full backdrop-blur-md active:scale-95 shadow-lg flex items-center justify-center transition-all ${
+              className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full border active:scale-95 flex items-center justify-center ${
                 currentVideo.downloaded
-                  ? 'bg-emerald-600/95 text-white'
-                  : 'bg-black/35 text-white hover:bg-black/55'
+                  ? 'bg-emerald-600 text-white border-emerald-400/40'
+                  : 'bg-black/55 text-white border-white/15'
               }`}
             >
               {downloadingId === currentVideo.id ? (
@@ -954,7 +1071,7 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
               onClick={goNext}
               aria-label="Next video"
               disabled={videos.length <= 1}
-              className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-black/35 hover:bg-black/55 backdrop-blur-md active:scale-95 text-white shadow-lg flex items-center justify-center transition-all disabled:opacity-35"
+              className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-black/55 border border-white/15 active:scale-95 text-white flex items-center justify-center disabled:opacity-35"
             >
               <ChevronDown className="w-6 h-6" />
             </button>
@@ -1005,11 +1122,12 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
                       alt={video.title}
                       referrerPolicy="no-referrer"
                       loading="lazy"
+                      decoding="async"
                       onError={(e) => {
                         const img = e.currentTarget;
                         if (!img.dataset.fallbackApplied) {
                           img.dataset.fallbackApplied = '1';
-                          img.src = '/src/assets/images/reel_alphabet_garden_1795774223198.jpg';
+                          img.src = ARTWORK.garden;
                         }
                       }}
                       className="w-full h-full object-cover"
@@ -1029,7 +1147,11 @@ export const ReelPlayer: React.FC<ReelPlayerProps> = ({
                     </p>
                     <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
                       {formatDuration(video.durationSeconds)}
-                      {video.downloaded ? ' · Offline Ready' : ''}
+                      {video.hasLocalVideoBlob
+                        ? ' · MP4 Offline'
+                        : video.downloaded
+                          ? ' · Offline Ready'
+                          : ''}
                     </p>
                   </div>
                 </button>

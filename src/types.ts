@@ -65,6 +65,8 @@ export interface VideoItem {
   melodyNotes: number[];
   downloaded: boolean;
   downloadSizeMb: number;
+  hasLocalVideoBlob?: boolean;
+  isLocalFile?: boolean;
   likedByChildIds: string[];
   createdAt: string;
 }

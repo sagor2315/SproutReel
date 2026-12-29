@@ -31,9 +31,56 @@ function base64ToBytes(base64: string): Uint8Array {
   return bytes;
 }
 
+let vaultDbPromise: Promise<IDBDatabase | null> | null = null;
+const derivedKeyCache = new Map<string, CryptoKey>();
+
+const TIMER_CACHE_KEY = 'sproutreel_timer_snapshot_v1';
+
+export function saveFastTimerSnapshot(childId: string, usedSecondsToday: number, dateStr: string): void {
+  try {
+    localStorage.setItem(
+      TIMER_CACHE_KEY,
+      JSON.stringify({ childId, usedSecondsToday, dateStr })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadFastTimerSnapshot(): {
+  childId: string;
+  usedSecondsToday: number;
+  dateStr: string;
+} | null {
+  try {
+    const raw = localStorage.getItem(TIMER_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      childId?: string;
+      usedSecondsToday?: number;
+      dateStr?: string;
+    };
+    if (
+      typeof parsed.childId === 'string' &&
+      typeof parsed.usedSecondsToday === 'number' &&
+      typeof parsed.dateStr === 'string'
+    ) {
+      return {
+        childId: parsed.childId,
+        usedSecondsToday: parsed.usedSecondsToday,
+        dateStr: parsed.dateStr,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function openVaultDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (vaultDbPromise) return vaultDbPromise;
+  vaultDbPromise = new Promise((resolve) => {
     try {
       const req = indexedDB.open(IDB_NAME, 1);
       req.onupgradeneeded = () => {
@@ -43,11 +90,16 @@ function openVaultDb(): Promise<IDBDatabase | null> {
         }
       };
       req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onerror = () => {
+        vaultDbPromise = null;
+        resolve(null);
+      };
     } catch {
+      vaultDbPromise = null;
       resolve(null);
     }
   });
+  return vaultDbPromise;
 }
 
 async function idbGetEnvelope(): Promise<string | null> {
@@ -80,7 +132,7 @@ async function idbSetEnvelope(serialized: string): Promise<boolean> {
   });
 }
 
-function getOrCreateDeviceMaterial(): { secret: string; salt: Uint8Array } {
+function getOrCreateDeviceMaterial(): { secret: string; salt: Uint8Array; saltB64: string } {
   let storedSalt = localStorage.getItem(DEVICE_SALT_KEY);
   if (!storedSalt) {
     const randomSalt = crypto.getRandomValues(new Uint8Array(16));
@@ -88,10 +140,15 @@ function getOrCreateDeviceMaterial(): { secret: string; salt: Uint8Array } {
     localStorage.setItem(DEVICE_SALT_KEY, storedSalt);
   }
   const localSeed = `sproutreel-local-sovereign-key:${window.location.origin}:${storedSalt}`;
-  return { secret: localSeed, salt: base64ToBytes(storedSalt) };
+  return { secret: localSeed, salt: base64ToBytes(storedSalt), saltB64: storedSalt };
 }
 
-async function deriveAesKey(passphrase: string, salt: Uint8Array): Promise<CryptoKey> {
+async function deriveAesKey(passphrase: string, salt: Uint8Array, cacheKey?: string): Promise<CryptoKey> {
+  if (cacheKey) {
+    const cached = derivedKeyCache.get(cacheKey);
+    if (cached) return cached;
+  }
+
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
     encoder.encode(passphrase),
@@ -100,7 +157,7 @@ async function deriveAesKey(passphrase: string, salt: Uint8Array): Promise<Crypt
     ['deriveKey']
   );
 
-  return crypto.subtle.deriveKey(
+  const key = await crypto.subtle.deriveKey(
     {
       name: 'PBKDF2',
       salt: salt.buffer as ArrayBuffer,
@@ -112,6 +169,11 @@ async function deriveAesKey(passphrase: string, salt: Uint8Array): Promise<Crypt
     false,
     ['encrypt', 'decrypt']
   );
+
+  if (cacheKey) {
+    derivedKeyCache.set(cacheKey, key);
+  }
+  return key;
 }
 
 export async function hashPin(pin: string): Promise<string> {
@@ -149,8 +211,8 @@ interface StoredEnvelope {
 }
 
 export async function saveEncryptedState(state: AppState): Promise<EncryptedVaultStats> {
-  const { secret, salt } = getOrCreateDeviceMaterial();
-  const key = await deriveAesKey(secret, salt);
+  const { secret, salt, saltB64 } = getOrCreateDeviceMaterial();
+  const key = await deriveAesKey(secret, salt, `device:${saltB64}`);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const payloadBytes = encoder.encode(JSON.stringify(state));
 
@@ -172,19 +234,17 @@ export async function saveEncryptedState(state: AppState): Promise<EncryptedVaul
 
   const serialized = JSON.stringify(envelope);
 
-  // Primary encrypted storage: IndexedDB (supports thousands of channel videos without 5MB localStorage limits)
+  // Primary encrypted storage: IndexedDB (async, non-blocking, supports thousands of videos without 5MB localStorage limits)
   const savedToIdb = await idbSetEnvelope(serialized);
 
-  // Mirror to localStorage only when small, or clear stale legacy copy once IndexedDB holds the full vault
+  // Only mirror to localStorage if IndexedDB is unavailable — avoids blocking the main thread on old Android phones!
   if (savedToIdb) {
     try {
-      if (serialized.length < 2_000_000) {
-        localStorage.setItem(VAULT_STORAGE_KEY, serialized);
-      } else {
+      if (localStorage.getItem(VAULT_STORAGE_KEY)) {
         localStorage.removeItem(VAULT_STORAGE_KEY);
       }
     } catch {
-      localStorage.removeItem(VAULT_STORAGE_KEY);
+      // Ignore
     }
   } else {
     try {
@@ -242,8 +302,8 @@ export async function loadEncryptedState(): Promise<{
     if (!envelope.iv || !envelope.ct) {
       return { state: null, stats: null };
     }
-    const { secret, salt } = getOrCreateDeviceMaterial();
-    const key = await deriveAesKey(secret, salt);
+    const { secret, salt, saltB64 } = getOrCreateDeviceMaterial();
+    const key = await deriveAesKey(secret, salt, `device:${saltB64}`);
     const iv = base64ToBytes(envelope.iv);
     const ct = base64ToBytes(envelope.ct);
 
@@ -271,6 +331,8 @@ export async function loadEncryptedState(): Promise<{
 
 export async function clearEncryptedVault(): Promise<void> {
   localStorage.removeItem(VAULT_STORAGE_KEY);
+  localStorage.removeItem(TIMER_CACHE_KEY);
+  derivedKeyCache.clear();
   const db = await openVaultDb();
   if (db) {
     const tx = db.transaction(IDB_STORE, 'readwrite');

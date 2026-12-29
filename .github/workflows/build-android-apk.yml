@@ -51,6 +51,23 @@ jobs:
           fi
           npx cap sync android
 
+      - name: Enable hardware acceleration and largeHeap for older Android devices
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ]; then
+            python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          txt = p.read_text(encoding="utf-8")
+          if "android:hardwareAccelerated=" not in txt:
+              txt = re.sub(r"<application\b", '<application\n        android:hardwareAccelerated="true"', txt, count=1)
+          if "android:largeHeap=" not in txt:
+              txt = re.sub(r"<application\b", '<application\n        android:largeHeap="true"', txt, count=1)
+          p.write_text(txt, encoding="utf-8")
+          print("Patched AndroidManifest.xml for smooth older Android performance")
+          PY
+          fi
+
       - name: Apply SproutReel app icons to Android launcher
         run: |
           if [ -f "public/pwa-512x512.png" ]; then

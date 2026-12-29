@@ -62,3 +62,22 @@
 .pb-safe {
   padding-bottom: max(env(safe-area-inset-bottom), 0.5rem);
 }
+
+/* Fallback for older Android 10 WebViews that lack dvh support */
+.app-full-h {
+  height: 100vh;
+  height: 100dvh;
+}
+
+/* Lightweight GPU layer promotion for 60fps Reels swiping on older phones */
+.gpu-slide {
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
+  contain: layout paint style;
+}
+
+.gpu-track {
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
+  will-change: transform;
+}

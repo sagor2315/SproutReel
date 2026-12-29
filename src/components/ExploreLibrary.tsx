@@ -193,6 +193,7 @@ export const ExploreLibrary: React.FC<ExploreLibraryProps> = ({
                       alt={video.title}
                       referrerPolicy="no-referrer"
                       loading="lazy"
+                      decoding="async"
                       onError={(e) => {
                         const img = e.currentTarget;
                         if (!img.dataset.fallbackApplied) {
@@ -204,10 +205,10 @@ export const ExploreLibrary: React.FC<ExploreLibraryProps> = ({
                     />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/55 via-transparent to-transparent" />
                     <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between text-white">
-                      <span className="w-12 h-12 rounded-full bg-white/95 text-sky-700 shadow-md flex items-center justify-center group-hover:scale-105 transition-transform">
+                      <span className="w-12 h-12 rounded-full bg-white/95 text-sky-700 flex items-center justify-center">
                         <Play className="w-6 h-6 fill-current ml-0.5" />
                       </span>
-                      <span className="font-mono tabular-nums text-xs font-semibold bg-black/55 backdrop-blur-sm px-2.5 py-1 rounded-lg">
+                      <span className="font-mono tabular-nums text-xs font-semibold bg-black/65 px-2.5 py-1 rounded-lg">
                         {formatDuration(video.durationSeconds)}
                       </span>
                     </div>

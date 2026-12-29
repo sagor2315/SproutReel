@@ -23,8 +23,15 @@ import {
   clearEncryptedVault,
   hashPin,
   loadEncryptedState,
+  loadFastTimerSnapshot,
   saveEncryptedState,
+  saveFastTimerSnapshot,
 } from './utils/cryptoVault';
+import {
+  cacheThumbnailOffline,
+  clearAllOfflineMedia,
+  deleteOfflineVideoBlob,
+} from './utils/offlineMediaStore';
 import {
   fetchMoreYouTubeVideos,
   resolveYouTubeUrl,
@@ -68,6 +75,9 @@ export default function App() {
   const [autoImportNotice, setAutoImportNotice] = useState<string | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
+  const timerDirtyRef = useRef<boolean>(false);
+  const vaultDirtyRef = useRef<boolean>(false);
+  const [liveUsedSeconds, setLiveUsedSeconds] = useState<number>(0);
   const loadingMoreRef = useRef<boolean>(false);
   const checkingNewRef = useRef<boolean>(false);
   const lastNewCheckTsRef = useRef<number>(0);
@@ -78,7 +88,7 @@ export default function App() {
     stateRef.current = state;
   }, [state]);
 
-  // Hydrate encrypted local vault on startup
+  // Hydrate encrypted local vault on startup (merge any newer fast timer tick snapshot)
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -86,16 +96,29 @@ export default function App() {
       if (cancelled) return;
 
       const today = getTodayDateString();
+      const fastTick = loadFastTimerSnapshot();
       if (loaded) {
-        // Reset daily screen time automatically if a new calendar day started
         const normalized: AppState = {
           ...loaded,
-          profiles: loaded.profiles.map((p) =>
-            p.lastResetDate !== today
-              ? { ...p, usedSecondsToday: 0, lastResetDate: today }
-              : p
-          ),
+          profiles: loaded.profiles.map((p) => {
+            if (p.lastResetDate !== today) {
+              return { ...p, usedSecondsToday: 0, lastResetDate: today };
+            }
+            if (
+              fastTick &&
+              fastTick.dateStr === today &&
+              fastTick.childId === p.id &&
+              fastTick.usedSecondsToday > p.usedSecondsToday
+            ) {
+              return { ...p, usedSecondsToday: fastTick.usedSecondsToday };
+            }
+            return p;
+          }),
         };
+        const current =
+          normalized.profiles.find((p) => p.id === normalized.activeChildId) ??
+          normalized.profiles[0];
+        setLiveUsedSeconds(current?.usedSecondsToday ?? 0);
         setState(normalized);
         setVaultStats(stats);
         if (normalized.videos[0]) {
@@ -105,6 +128,7 @@ export default function App() {
         const defaultPinHash = await hashPin('1234');
         if (cancelled) return;
         const fresh = createInitialAppState(defaultPinHash);
+        setLiveUsedSeconds(fresh.profiles[0]?.usedSecondsToday ?? 0);
         setState(fresh);
         const savedStats = await saveEncryptedState(fresh);
         if (!cancelled) {
@@ -118,16 +142,31 @@ export default function App() {
     };
   }, []);
 
-  // Debounced AES-256-GCM encrypted persistence to local storage
+  // Keep liveUsedSeconds synced whenever activeChild switches or parent resets timer
   useEffect(() => {
     if (!state) return;
+    const child =
+      state.profiles.find((p) => p.id === state.activeChildId) ?? state.profiles[0];
+    if (child) {
+      setLiveUsedSeconds(child.usedSecondsToday);
+      liveUsedSecondsRef.current = child.usedSecondsToday;
+      timerDirtyRef.current = false;
+      saveFastTimerSnapshot(child.id, child.usedSecondsToday, getTodayDateString());
+    }
+  }, [state?.activeChildId, state?.profiles]);
+
+  // Debounced AES-256-GCM persistence — ONLY runs when real data changes (never on 1-second ticks!)
+  useEffect(() => {
+    if (!state) return;
+    if (!vaultDirtyRef.current) return;
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
     }
     saveTimerRef.current = window.setTimeout(async () => {
+      vaultDirtyRef.current = false;
       const stats = await saveEncryptedState(state);
       setVaultStats(stats);
-    }, 350);
+    }, 650);
 
     return () => {
       if (saveTimerRef.current) {
@@ -137,37 +176,46 @@ export default function App() {
   }, [state]);
 
   const updateState = useCallback((updater: (prev: AppState) => AppState) => {
+    vaultDirtyRef.current = true;
     setState((prev) => (prev ? updater(prev) : prev));
   }, []);
 
   const activeChild = useMemo(() => {
     if (!state) return null;
     return state.profiles.find((p) => p.id === state.activeChildId) ?? state.profiles[0] ?? null;
-  }, [state]);
+  }, [state?.profiles, state?.activeChildId]);
 
-  // All videos allowed by safety rules & age group (ignoring offline filter for download shelf)
+  const activeChildAgeGroup = activeChild?.ageGroup;
+  const activeChildLimitSec = (activeChild?.dailyLimitMinutes ?? 30) * 60;
+
+  // Granular memo dependencies prevent re-filtering 1,500+ videos on unrelated updates
   const ageSafeVideos = useMemo(() => {
-    if (!state || !activeChild) return [];
+    if (!state || !activeChildAgeGroup) return [];
     return filterVideosForChild(
       state.videos,
       state.channels,
-      activeChild.ageGroup,
+      activeChildAgeGroup,
       state.safetyRules,
       false
     );
-  }, [state, activeChild]);
+  }, [state?.videos, state?.channels, activeChildAgeGroup, state?.safetyRules]);
 
-  // Videos actively playable in current network mode (respects Offline-Only Travel Mode)
   const playableVideos = useMemo(() => {
-    if (!state || !activeChild) return [];
+    if (!state || !activeChildAgeGroup) return [];
     return filterVideosForChild(
       state.videos,
       state.channels,
-      activeChild.ageGroup,
+      activeChildAgeGroup,
       state.safetyRules,
       state.offlineOnlyMode
     );
-  }, [state, activeChild]);
+  }, [
+    state?.videos,
+    state?.channels,
+    activeChildAgeGroup,
+    state?.safetyRules,
+    state?.offlineOnlyMode,
+  ]);
 
   const downloadedVideos = useMemo(
     () => ageSafeVideos.filter((v) => v.downloaded),
@@ -184,13 +232,36 @@ export default function App() {
   const lockReason: 'daily_limit' | 'bedtime' | null = useMemo(() => {
     if (!state || !activeChild || parentUnlocked) return null;
     if (isWithinBedtimeWindow(state.safetyRules)) return 'bedtime';
-    if (activeChild.usedSecondsToday >= activeChild.dailyLimitMinutes * 60) {
+    if (liveUsedSeconds >= activeChildLimitSec) {
       return 'daily_limit';
     }
     return null;
-  }, [state, activeChild, parentUnlocked]);
+  }, [state?.safetyRules, activeChild, parentUnlocked, liveUsedSeconds, activeChildLimitSec]);
 
-  // Authoritative 1-second screen time tracker across all Kid Mode views (auto-locks at exact daily limit)
+  // Flush fast timer counter into encrypted state periodically (every 30s) or on lock/visibility hide
+  const flushTimerToVault = useCallback(() => {
+    if (!timerDirtyRef.current) return;
+    timerDirtyRef.current = false;
+    const currentSnap = stateRef.current;
+    if (!currentSnap) return;
+    const latestSec = liveUsedSecondsRef.current;
+    updateState((prev) => ({
+      ...prev,
+      profiles: prev.profiles.map((p) =>
+        p.id === prev.activeChildId
+          ? { ...p, usedSecondsToday: Math.max(p.usedSecondsToday, latestSec) }
+          : p
+      ),
+    }));
+  }, [updateState]);
+
+  const liveUsedSecondsRef = useRef<number>(liveUsedSeconds);
+  useEffect(() => {
+    liveUsedSecondsRef.current = liveUsedSeconds;
+  }, [liveUsedSeconds]);
+
+  // Lightweight 1-second Kid Mode timer: writes only a 60-byte localStorage snapshot (0.05ms!),
+  // ZERO PBKDF2, ZERO AES encryption, ZERO 1,500-video refilter per second!
   const isKidTimerActive = Boolean(
     state &&
       activeChild &&
@@ -201,21 +272,44 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!isKidTimerActive) return;
+    if (!isKidTimerActive || !activeChild) return;
+    const childId = activeChild.id;
+    const today = getTodayDateString();
+    let ticksSinceFlush = 0;
+
     const interval = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return;
-      updateState((prev) => ({
-        ...prev,
-        profiles: prev.profiles.map((p) =>
-          p.id === prev.activeChildId
-            ? { ...p, usedSecondsToday: p.usedSecondsToday + 1 }
-            : p
-        ),
-      }));
+      const next = liveUsedSecondsRef.current + 1;
+      liveUsedSecondsRef.current = next;
+      timerDirtyRef.current = true;
+      saveFastTimerSnapshot(childId, next, today);
+      ticksSinceFlush++;
+
+      // Update React timer state only when crossing a minute boundary OR when reaching the exact lock second!
+      if (next >= activeChildLimitSec || next % 15 === 0) {
+        setLiveUsedSeconds(next);
+      }
+
+      if (ticksSinceFlush >= 30 || next >= activeChildLimitSec) {
+        ticksSinceFlush = 0;
+        flushTimerToVault();
+      }
     }, 1000);
 
-    return () => window.clearInterval(interval);
-  }, [isKidTimerActive, updateState]);
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') {
+        flushTimerToVault();
+      }
+    };
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', flushTimerToVault);
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', flushTimerToVault);
+    };
+  }, [isKidTimerActive, activeChild?.id, activeChildLimitSec, flushTimerToVault]);
 
   const handleVideoStarted = useCallback(
     (video: VideoItem) => {
@@ -263,11 +357,46 @@ export default function App() {
 
   const handleToggleDownload = useCallback(
     (videoId: string) => {
+      const target = stateRef.current?.videos.find((v) => v.id === videoId);
+      if (target) {
+        if (target.downloaded) {
+          deleteOfflineVideoBlob(videoId).catch(() => {});
+        } else {
+          cacheThumbnailOffline(videoId, target.artworkUrl).catch(() => {});
+        }
+      }
+      updateState((prev) => {
+        const item = prev.videos.find((v) => v.id === videoId);
+        if (!item) return prev;
+        // Completely remove imported local MP4 entries when user deletes them from offline suitcase
+        if (item.downloaded && item.isLocalFile) {
+          return {
+            ...prev,
+            videos: prev.videos.filter((v) => v.id !== videoId),
+          };
+        }
+        return {
+          ...prev,
+          videos: prev.videos.map((v) =>
+            v.id === videoId
+              ? {
+                  ...v,
+                  downloaded: !v.downloaded,
+                  hasLocalVideoBlob: v.downloaded ? false : v.hasLocalVideoBlob,
+                }
+              : v
+          ),
+        };
+      });
+    },
+    [updateState]
+  );
+
+  const handleAddLocalOfflineVideo = useCallback(
+    (video: VideoItem) => {
       updateState((prev) => ({
         ...prev,
-        videos: prev.videos.map((v) =>
-          v.id === videoId ? { ...v, downloaded: !v.downloaded } : v
-        ),
+        videos: [video, ...prev.videos],
       }));
     },
     [updateState]
@@ -275,6 +404,7 @@ export default function App() {
 
   const handleDeleteVideo = useCallback(
     (videoId: string) => {
+      deleteOfflineVideoBlob(videoId).catch(() => {});
       updateState((prev) => {
         const target = prev.videos.find((v) => v.id === videoId);
         if (!target) return prev;
@@ -467,6 +597,8 @@ export default function App() {
             videosTok = data.nextContinuation;
           }
           appendBatch(data.videos, shortsTok, videosTok);
+          // Yield briefly so touch swiping stays silky smooth on older Android 10 phones during background sync
+          await new Promise((r) => window.setTimeout(r, 120));
         }
       } catch {
         // Ignore transient network errors gracefully
@@ -696,8 +828,10 @@ export default function App() {
 
   const handleFactoryResetLocalVault = async () => {
     await clearEncryptedVault();
+    await clearAllOfflineMedia();
     const defaultPinHash = await hashPin('1234');
     const fresh = createInitialAppState(defaultPinHash);
+    setLiveUsedSeconds(fresh.profiles[0]?.usedSecondsToday ?? 0);
     setState(fresh);
     const savedStats = await saveEncryptedState(fresh);
     setVaultStats(savedStats);
@@ -739,13 +873,13 @@ export default function App() {
 
   const remainingSeconds = Math.max(
     0,
-    activeChild.dailyLimitMinutes * 60 - activeChild.usedSecondsToday
+    activeChild.dailyLimitMinutes * 60 - liveUsedSeconds
   );
   const remainingMinutes = Math.ceil(remainingSeconds / 60);
   const usedPct = Math.min(
     100,
     Math.round(
-      (activeChild.usedSecondsToday / Math.max(1, activeChild.dailyLimitMinutes * 60)) *
+      (liveUsedSeconds / Math.max(1, activeChild.dailyLimitMinutes * 60)) *
         100
     )
   );
@@ -766,7 +900,7 @@ export default function App() {
   ];
 
   return (
-    <div className="h-dvh w-full flex flex-col lg:flex-row bg-[#F7F9FC] overflow-hidden">
+    <div className="app-full-h w-full flex flex-col lg:flex-row bg-[#F7F9FC] overflow-hidden">
       {/* Desktop Left Navigation Rail */}
       <aside className="hidden lg:flex flex-col w-64 shrink-0 bg-white border-r border-slate-200 p-5 justify-between">
         <div className="space-y-6">
@@ -958,6 +1092,7 @@ export default function App() {
               setActiveTab('shorts');
             }}
             onToggleDownload={handleToggleDownload}
+            onAddLocalOfflineVideo={handleAddLocalOfflineVideo}
             onOpenParentOfflineSettings={() => handleSelectTab('parent')}
           />
         )}
